@@ -1,0 +1,101 @@
+ARG API_BASE_IMAGE=ubuntu:24.04
+FROM ${API_BASE_IMAGE}
+
+ARG APT_MIRROR=
+ARG PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple
+ARG INCLUDE_PADDLEOCR_MODELS=false
+ARG PADDLEOCR_WARMUP_SERVER_URL=
+ARG PADDLEOCR_WARMUP_MODEL=PaddleOCR-VL-1.6-0.9B
+ARG PADDLEOCR_WARMUP_INPUT=/tmp/paddleocr-warmup-reference.pdf
+ARG PADDLEOCR_WARMUP_CONTEXT_INPUT=scripts/release/make_paddleocr_warmup_pdf.py
+ARG PADDLEOCR_CACHE_HOME=/root/.paddlex
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_INDEX_URL=${PIP_INDEX_URL} \
+    RUNTIME_ROOT=/app \
+    PYTHONPATH=/app:/app/src \
+    PATH=/opt/venv/bin:$PATH
+
+WORKDIR /app
+
+RUN if [ -n "${APT_MIRROR}" ]; then \
+        sed -i \
+          -e "s|http://archive.ubuntu.com/ubuntu|${APT_MIRROR}|g" \
+          -e "s|https://archive.ubuntu.com/ubuntu|${APT_MIRROR}|g" \
+          -e "s|http://security.ubuntu.com/ubuntu|${APT_MIRROR}|g" \
+          -e "s|https://security.ubuntu.com/ubuntu|${APT_MIRROR}|g" \
+          -e "s|http://ports.ubuntu.com/ubuntu-ports|${APT_MIRROR}|g" \
+          -e "s|https://ports.ubuntu.com/ubuntu-ports|${APT_MIRROR}|g" \
+          /etc/apt/sources.list /etc/apt/sources.list.d/*.sources 2>/dev/null || true; \
+    fi
+
+RUN apt-get update -o APT::Update::Error-Mode=any && apt-cache show build-essential >/dev/null
+RUN apt-get install -y --no-install-recommends build-essential
+RUN apt-get install -y --no-install-recommends ca-certificates
+RUN apt-get install -y --no-install-recommends curl
+RUN apt-get install -y --no-install-recommends fontconfig
+RUN apt-get install -y --no-install-recommends fonts-dejavu
+RUN apt-get install -y --no-install-recommends fonts-noto-cjk
+RUN apt-get install -y --no-install-recommends libgl1
+RUN apt-get install -y --no-install-recommends libreoffice
+RUN apt-get install -y --no-install-recommends libgomp1
+RUN apt-get install -y --no-install-recommends nodejs
+RUN apt-get install -y --no-install-recommends npm
+RUN apt-get install -y --no-install-recommends python3.12
+RUN apt-get install -y --no-install-recommends python3.12-dev
+RUN apt-get install -y --no-install-recommends python3.12-venv
+RUN command -v curl >/dev/null
+RUN command -v libreoffice >/dev/null
+RUN command -v npm >/dev/null
+RUN command -v npx >/dev/null
+RUN libreoffice --headless --version >/dev/null
+RUN rm -rf /var/lib/apt/lists/*
+
+COPY requirements.txt /app/requirements.txt
+
+RUN python3.12 -m venv /opt/venv \
+    && /opt/venv/bin/python -c "import sys; raise SystemExit(0 if sys.version_info[:2] == (3, 12) else 1)" \
+    && /opt/venv/bin/python -m pip install --index-url ${PIP_INDEX_URL} --upgrade pip \
+    && /opt/venv/bin/python -m pip install --index-url ${PIP_INDEX_URL} -r /app/requirements.txt
+
+COPY src /app/src
+COPY resource /app/resource
+COPY scripts/release/offline.yaml /app/config/config.yaml
+COPY pyproject.toml /app/pyproject.toml
+COPY scripts/release/make_paddleocr_warmup_pdf.py /app/scripts/release/make_paddleocr_warmup_pdf.py
+COPY ${PADDLEOCR_WARMUP_CONTEXT_INPUT} /tmp/paddleocr-warmup-input.pdf
+
+RUN if [ "${INCLUDE_PADDLEOCR_MODELS}" = "true" ]; then \
+        test -n "${PADDLEOCR_WARMUP_SERVER_URL}" || (echo "PADDLEOCR_WARMUP_SERVER_URL is required when INCLUDE_PADDLEOCR_MODELS=true" >&2; exit 1); \
+        if [ ! -f "${PADDLEOCR_WARMUP_INPUT}" ] && [ "${PADDLEOCR_WARMUP_INPUT}" = "/tmp/paddleocr-warmup-reference.pdf" ]; then \
+          python /app/scripts/release/make_paddleocr_warmup_pdf.py "${PADDLEOCR_WARMUP_INPUT}"; \
+        fi; \
+        test -f "${PADDLEOCR_WARMUP_INPUT}" || (echo "PaddleOCR warmup input not found: ${PADDLEOCR_WARMUP_INPUT}" >&2; exit 1); \
+        mkdir -p "${PADDLEOCR_CACHE_HOME}" /tmp/paddleocr-warmup /tmp/paddleocr-home; \
+        PADDLE_PDX_CACHE_HOME="${PADDLEOCR_CACHE_HOME}" \
+        PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK=True \
+        HOME=/tmp/paddleocr-home \
+        USERPROFILE=/tmp/paddleocr-home \
+        XDG_CACHE_HOME=/tmp/paddleocr-home/.cache \
+        PADDLE_HOME=/tmp/paddleocr-home/.cache/paddle \
+        paddleocr doc_parser \
+          --input "${PADDLEOCR_WARMUP_INPUT}" \
+          --vl_rec_backend vllm-server \
+          --vl_rec_server_url "${PADDLEOCR_WARMUP_SERVER_URL}" \
+          --vl_rec_model_name "${PADDLEOCR_WARMUP_MODEL}" \
+          --save_path /tmp/paddleocr-warmup \
+          --use_layout_detection False \
+          --use_doc_orientation_classify False \
+          --use_doc_unwarping False \
+          --use_chart_recognition False \
+          --use_seal_recognition False \
+          --use_ocr_for_image_block False; \
+        find "${PADDLEOCR_CACHE_HOME}" -type f -print -quit | grep -q . || (echo "PaddleOCR warmup did not populate ${PADDLEOCR_CACHE_HOME}" >&2; exit 1); \
+        rm -rf /tmp/paddleocr-warmup /tmp/paddleocr-home; \
+    fi
+
+EXPOSE 10706
+
+CMD ["python", "-m", "uvicorn", "src.app:app", "--host", "0.0.0.0", "--port", "10706", "--proxy-headers", "--forwarded-allow-ips", "*"]

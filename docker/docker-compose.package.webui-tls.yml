@@ -1,0 +1,17 @@
+version: "3.3"
+
+services:
+  webui:
+    environment:
+      WEBUI_TLS_ENABLED: "true"
+    labels:
+      com.tasi-agents.webui.tls-cert-sha256: "${WEBUI_TLS_CERT_SHA256}"
+    volumes:
+      - type: bind
+        source: "${WEBUI_TLS_CERT:?Specify the WebUI TLS certificate}"
+        target: /run/tasi-webui/cert.pem
+        read_only: true
+      - type: bind
+        source: "${WEBUI_TLS_KEY:?Specify the WebUI TLS private key}"
+        target: /run/tasi-webui/key.pem
+        read_only: true

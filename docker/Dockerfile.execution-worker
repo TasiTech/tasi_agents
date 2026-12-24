@@ -1,0 +1,25 @@
+# Build from a filtered source tree with the offline execution-deps image.
+ARG DEPS_IMAGE
+FROM python:3.12-slim-bookworm AS staging
+WORKDIR /opt/tasi
+COPY src/__init__.py src/
+COPY src/agent/ src/agent/
+COPY src/common/ src/common/
+COPY src/doc_processor/ src/doc_processor/
+COPY src/knowledge_base/ src/knowledge_base/
+COPY src/api/__init__.py src/api/base_api.py src/api/
+RUN python -c "from pathlib import Path; [p.unlink() for p in Path('src/agent/vm').glob('*.py') if p.stem not in {'__init__','bridge','worker','wire','transfer','routing','packages','office_preview','office_render','tool_catalog','workspace_tools','web_tools','mcp_demo','mcp_demo_server','mcp_runtime'}]"
+
+FROM ${DEPS_IMAGE}
+LABEL io.tasi.session-worker=1 io.tasi.isolation=kata-v1 io.tasi.ssh-proxy=1 io.tasi.runc=1 io.tasi.runc-root=1 io.tasi.private-endpoints=1
+ENV PYTHONPATH=/opt/tasi RUNTIME_ROOT=/opt/tasi PYTHONDONTWRITEBYTECODE=1 PIP_NO_INDEX=1
+WORKDIR /workspace
+WORKDIR /opt/tasi
+COPY --from=staging /opt/tasi/src/ src/
+COPY src/agent/vm/session_manager.py src/agent/vm/guest_limits.py src/agent/vm/disk_guard.py /opt/tasi/
+COPY src/agent/vm/session_root.py src/agent/vm/public_proxy.py src/agent/vm/skill_mount.py /opt/tasi/
+COPY docker/vm-wheels/ /opt/tasi/wheels/
+RUN test -x /usr/bin/ssh && chmod 0755 /opt/tasi/wheels && chmod 0644 /opt/tasi/wheels/*
+USER 65534:65534
+RUN WORKSPACE_BASE_PATH=/tmp/build-check TASI_VM_WORKER=1 python -P -s -c "from pathlib import Path; from src.agent.vm.worker import SessionTools; from src.agent.vm.transfer import GuestFiles; from src.agent.agents_manager import AgentsManager; from src.agent.vm.packages import verify_wheel_directory; SessionTools(Path.cwd(),'smoke',[]); verify_wheel_directory()"
+ENTRYPOINT ["python", "-I", "-B", "/opt/tasi/session_manager.py"]

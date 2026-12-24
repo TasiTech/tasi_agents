@@ -1,0 +1,105 @@
+version: "3.8"
+
+services:
+  vllm-embedding:
+    image: ${VLLM_IMAGE:-vllm-ascend-runtime:v0.23.0rc1-310p}
+    restart: unless-stopped
+    entrypoint: ["python3", "-m", "vllm.entrypoints.openai.api_server"]
+    command: --host 0.0.0.0 --port 8000 --model ${EMBEDDING_MODEL_NAME:-Qwen/Qwen3-Embedding-0.6B} --pooler-config.task embed
+    ports:
+      - "${VLLM_EMBEDDING_PORT:-30010}:8000"
+    shm_size: ${VLLM_ASCEND_SHM_SIZE:-1g}
+    devices:
+      - "/dev/davinci${VLLM_EMBEDDING_GPU_DEVICE:-0}:/dev/davinci${VLLM_EMBEDDING_GPU_DEVICE:-0}"
+      - "/dev/davinci_manager:/dev/davinci_manager"
+      - "/dev/devmm_svm:/dev/devmm_svm"
+      - "/dev/hisi_hdc:/dev/hisi_hdc"
+    volumes:
+      - /usr/local/dcmi:/usr/local/dcmi
+      - /usr/local/Ascend/driver/tools/hccn_tool:/usr/local/Ascend/driver/tools/hccn_tool
+      - /usr/local/bin/npu-smi:/usr/local/bin/npu-smi
+      - /usr/local/Ascend/driver/lib64/:/usr/local/Ascend/driver/lib64/
+      - /usr/local/Ascend/driver/version.info:/usr/local/Ascend/driver/version.info
+      - /etc/ascend_install.info:/etc/ascend_install.info
+    environment:
+      ASCEND_RT_VISIBLE_DEVICES: ${VLLM_EMBEDDING_GPU_DEVICE:-0}
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost:8000/health || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+
+  vllm-rerank:
+    image: ${VLLM_IMAGE:-vllm-ascend-runtime:v0.23.0rc1-310p}
+    restart: unless-stopped
+    entrypoint: ["python3", "-m", "vllm.entrypoints.openai.api_server"]
+    command: --host 0.0.0.0 --port 8000 --model ${RERANK_MODEL_NAME:-Qwen/Qwen3-Reranker-0.6B} --pooler-config.task classify
+    ports:
+      - "${VLLM_RERANK_PORT:-30011}:8000"
+    shm_size: ${VLLM_ASCEND_SHM_SIZE:-1g}
+    devices:
+      - "/dev/davinci${VLLM_RERANK_GPU_DEVICE:-0}:/dev/davinci${VLLM_RERANK_GPU_DEVICE:-0}"
+      - "/dev/davinci_manager:/dev/davinci_manager"
+      - "/dev/devmm_svm:/dev/devmm_svm"
+      - "/dev/hisi_hdc:/dev/hisi_hdc"
+    volumes:
+      - /usr/local/dcmi:/usr/local/dcmi
+      - /usr/local/Ascend/driver/tools/hccn_tool:/usr/local/Ascend/driver/tools/hccn_tool
+      - /usr/local/bin/npu-smi:/usr/local/bin/npu-smi
+      - /usr/local/Ascend/driver/lib64/:/usr/local/Ascend/driver/lib64/
+      - /usr/local/Ascend/driver/version.info:/usr/local/Ascend/driver/version.info
+      - /etc/ascend_install.info:/etc/ascend_install.info
+    environment:
+      ASCEND_RT_VISIBLE_DEVICES: ${VLLM_RERANK_GPU_DEVICE:-0}
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost:8000/health || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+
+  vllm-image-embedding:
+    image: ${VLLM_IMAGE:-vllm-ascend-runtime:v0.23.0rc1-310p}
+    restart: unless-stopped
+    entrypoint: ["python3", "-m", "vllm.entrypoints.openai.api_server"]
+    command: --host 0.0.0.0 --port 8000 --model ${VLLM_IMAGE_EMBEDDING_MODEL:-Qwen/Qwen3-VL-Embedding-2B} --runner pooling --pooler-config.task embed
+    ports:
+      - "${VLLM_IMAGE_EMBEDDING_PORT:-30014}:8000"
+    shm_size: ${VLLM_ASCEND_SHM_SIZE:-1g}
+    devices:
+      - "/dev/davinci${VLLM_IMAGE_EMBEDDING_GPU_DEVICE:-0}:/dev/davinci${VLLM_IMAGE_EMBEDDING_GPU_DEVICE:-0}"
+      - "/dev/davinci_manager:/dev/davinci_manager"
+      - "/dev/devmm_svm:/dev/devmm_svm"
+      - "/dev/hisi_hdc:/dev/hisi_hdc"
+    volumes:
+      - /usr/local/dcmi:/usr/local/dcmi
+      - /usr/local/Ascend/driver/tools/hccn_tool:/usr/local/Ascend/driver/tools/hccn_tool
+      - /usr/local/bin/npu-smi:/usr/local/bin/npu-smi
+      - /usr/local/Ascend/driver/lib64/:/usr/local/Ascend/driver/lib64/
+      - /usr/local/Ascend/driver/version.info:/usr/local/Ascend/driver/version.info
+      - /etc/ascend_install.info:/etc/ascend_install.info
+    environment:
+      ASCEND_RT_VISIBLE_DEVICES: ${VLLM_IMAGE_EMBEDDING_GPU_DEVICE:-0}
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost:8000/health || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+
+  api:
+    environment:
+      EMBEDDING_MODEL_NAME: ${EMBEDDING_MODEL_NAME:-Qwen/Qwen3-Embedding-0.6B}
+      EMBEDDING_BASE_URL: ${EMBEDDING_BASE_URL:-http://vllm-embedding:8000/v1}
+      EMBEDDING_API_KEY: ${EMBEDDING_API_KEY:-}
+      EMBEDDING_PARAMS: "${EMBEDDING_PARAMS:-}"
+      IMAGE_MODEL_NAME: ${IMAGE_MODEL_NAME:-Qwen/Qwen3-VL-Embedding-2B}
+      IMAGE_ENDPOINT: ${IMAGE_ENDPOINT:-http://vllm-image-embedding:8000/v2/embed}
+      IMAGE_API_KEY: ${IMAGE_API_KEY:-}
+      IMAGE_PARAMS: '${IMAGE_PARAMS:-{"api_format":"vllm_v2_embed","embedding_dim":2048,"timeout":60}}'
+      DOCUMENT_INDEX_IMAGES: ${DOCUMENT_INDEX_IMAGES:-true}
+      RERANK_MODEL_NAME: ${RERANK_MODEL_NAME:-Qwen/Qwen3-Reranker-0.6B}
+      RERANK_BASE_URL: ${RERANK_BASE_URL:-http://vllm-rerank:8000/v1}
+      RERANK_API_KEY: ${RERANK_API_KEY:-}
+      RERANK_PARAMS: "${RERANK_PARAMS:-}"

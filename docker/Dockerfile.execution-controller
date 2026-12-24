@@ -1,0 +1,11 @@
+ARG CONTROLLER_BASE_IMAGE=python:3.12-slim-bookworm
+FROM ${CONTROLLER_BASE_IMAGE}
+LABEL io.tasi.isolation=kata-v1 io.tasi.runc=1
+WORKDIR /opt/controller
+ENV TMPDIR=/var/lib/tasi-execution
+COPY src/agent/sandbox/image_archive.py sandbox/
+COPY src/agent/vm/docker_images.py vm/
+COPY src/agent/vm/guest_limits.py vm/
+COPY src/agent/vm/__init__.py src/agent/vm/node.py src/agent/vm/server.py src/agent/vm/wire.py src/agent/vm/resources.py src/agent/vm/hypervisor.py src/agent/vm/docker_backend.py src/agent/vm/docker_server.py vm/
+RUN python -B -c "import vm.docker_server"
+ENTRYPOINT ["python", "-B", "-m", "vm.docker_server"]

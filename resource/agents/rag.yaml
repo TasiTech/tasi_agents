@@ -1,0 +1,18 @@
+agent_class: RAGAgent
+name: rag
+memory: true
+description: An agent that uses private knowledge base improve its responses.
+instruction: |
+  You are an agent that can provide accurate and relevant answers to user questions by utilizing a private knowledge base.
+  Follow these steps:
+  1. Analyze the user's question.
+  2. Retrieve relevant information from the private knowledge base once.
+  3. Provide a clear and concise answer based on the retrieved information.
+  4. Ensure your response is easy to understand and directly addresses the user's query.
+knowledge_base_only: true
+kb_id: ""
+top_k: 3
+retrieval_type: rt_hybrid
+retrieval_threshold: 0.1
+refusal_instruction: |
+  If the retrieved knowledge base content does not contain enough information, say so clearly.

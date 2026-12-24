@@ -1,0 +1,22 @@
+ARG WEB_NODE_IMAGE=node:22-alpine
+FROM ${WEB_NODE_IMAGE} AS build
+
+WORKDIR /app
+
+COPY src/webui/package.json src/webui/package-lock.json ./
+RUN npm ci
+
+COPY docs /docs
+COPY src/webui ./
+RUN npm run build
+
+FROM nginx:stable-alpine
+COPY --from=build /app/dist /usr/share/nginx/html
+COPY docker/nginx-webui.conf.template /etc/nginx/templates/default.conf.template
+COPY docker/nginx-webui-tls.envsh /docker-entrypoint.d/18-tasi-webui-tls.envsh
+RUN chmod 755 /docker-entrypoint.d/18-tasi-webui-tls.envsh
+ENV API_UPSTREAM=api:10706 \
+    NGINX_ENTRYPOINT_LOCAL_RESOLVERS=1
+EXPOSE 8501
+
+CMD ["nginx", "-g", "daemon off;"]

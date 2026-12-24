@@ -1,0 +1,38 @@
+agent_class: WorkflowAgent
+name: workflow_agent
+memory: true
+description: A structured workflow agent that runs configured nodes step by step.
+instruction: |
+  You are a workflow agent. Execute the configured workflow reliably and return the final answer.
+workflow:
+  start: start
+  max_steps: 20
+  nodes:
+    start:
+      type: start
+      next: knowledge
+    knowledge:
+      type: kb_search
+      query: "{{query}}"
+      kb_id: ""
+      top_k: 3
+      retrieval_type: rt_hybrid
+      retrieval_threshold: 0.1
+      output_key: references
+      next: llm
+    llm:
+      type: llm
+      stream: true
+      instruction: You are a helpful workflow step.
+      prompt: |
+        Question: {{query}}
+
+        Knowledge context:
+        {{references.result}}
+
+        Answer the question using the knowledge context when it is relevant.
+      output_key: llm_result
+      next: answer
+    answer:
+      type: answer
+      content: "{{llm_result}}"

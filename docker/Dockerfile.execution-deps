@@ -1,0 +1,14 @@
+# The final stage receives only files from the worker distribution allowlist.
+ARG API_IMAGE
+FROM ${API_IMAGE} AS dependencies
+COPY worker_deps.py /build/worker_deps.py
+RUN python -I -B /build/worker_deps.py
+
+FROM python:3.12-slim-bookworm
+COPY --from=dependencies /worker-deps/ /usr/local/lib/python3.12/site-packages/
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends bubblewrap openssh-client libreoffice-writer libreoffice-calc libreoffice-impress fonts-noto-cjk \
+    && rm -rf /var/lib/apt/lists/* \
+    && soffice --version
+ENV OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1 PIP_NO_INDEX=1
+RUN python -I -c "import fastapi,boto3,numpy,pandas,docx,pptx,regex,cryptography,redis,jieba,mcp; from mcp.server.fastmcp import FastMCP"

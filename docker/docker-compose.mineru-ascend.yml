@@ -1,0 +1,44 @@
+version: "3.8"
+
+services:
+  mineru-openai-server:
+    image: ${VLLM_IMAGE:-vllm-ascend-runtime:v0.23.0rc1-310p}
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.vllm-ascend
+      args:
+        VLLM_ASCEND_BASE_IMAGE: ${VLLM_ASCEND_BASE_IMAGE:-quay.io/ascend/vllm-ascend:v0.23.0rc1-310p}
+        PIP_INDEX_URL: ${PIP_INDEX_URL:-https://pypi.tuna.tsinghua.edu.cn/simple}
+        MINERU_MODEL_DOWNLOAD_SOURCE: ${MINERU_MODEL_DOWNLOAD_SOURCE:-modelscope}
+    restart: unless-stopped
+    environment:
+      MINERU_MODEL_SOURCE: local
+      ASCEND_RT_VISIBLE_DEVICES: ${MINERU_GPU_DEVICE:-0}
+    entrypoint: ["mineru-openai-server"]
+    command: --host 0.0.0.0 --port 30000
+    ports:
+      - "${MINERU_OPENAI_PORT:-30000}:30000"
+    shm_size: ${VLLM_ASCEND_SHM_SIZE:-1g}
+    devices:
+      - "/dev/davinci${MINERU_GPU_DEVICE:-0}:/dev/davinci${MINERU_GPU_DEVICE:-0}"
+      - "/dev/davinci_manager:/dev/davinci_manager"
+      - "/dev/devmm_svm:/dev/devmm_svm"
+      - "/dev/hisi_hdc:/dev/hisi_hdc"
+    volumes:
+      - /usr/local/dcmi:/usr/local/dcmi
+      - /usr/local/Ascend/driver/tools/hccn_tool:/usr/local/Ascend/driver/tools/hccn_tool
+      - /usr/local/bin/npu-smi:/usr/local/bin/npu-smi
+      - /usr/local/Ascend/driver/lib64/:/usr/local/Ascend/driver/lib64/
+      - /usr/local/Ascend/driver/version.info:/usr/local/Ascend/driver/version.info
+      - /etc/ascend_install.info:/etc/ascend_install.info
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost:30000/health || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+
+  api:
+    environment:
+      MINERU_BACKEND: vlm-http-client
+      MINERU_SERVER_URL: ${MINERU_SERVER_URL:-http://mineru-openai-server:30000}

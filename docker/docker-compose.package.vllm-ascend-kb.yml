@@ -1,0 +1,68 @@
+version: "3.3"
+
+services:
+  vllm-embedding:
+    image: ${VLLM_IMAGE}
+    restart: unless-stopped
+    command: --host 0.0.0.0 --port 8000 --model ${EMBEDDING_MODEL_NAME} --pooler-config.task embed
+    ports:
+      - "${VLLM_EMBEDDING_PORT}:8000"
+    shm_size: ${VLLM_ASCEND_SHM_SIZE}
+    devices:
+      - "/dev/davinci${VLLM_EMBEDDING_GPU_DEVICE}:/dev/davinci${VLLM_EMBEDDING_GPU_DEVICE}"
+      - "/dev/davinci_manager:/dev/davinci_manager"
+      - "/dev/devmm_svm:/dev/devmm_svm"
+      - "/dev/hisi_hdc:/dev/hisi_hdc"
+    volumes:
+      - /usr/local/dcmi:/usr/local/dcmi
+      - /usr/local/Ascend/driver/tools/hccn_tool:/usr/local/Ascend/driver/tools/hccn_tool
+      - /usr/local/bin/npu-smi:/usr/local/bin/npu-smi
+      - /usr/local/Ascend/driver/lib64/:/usr/local/Ascend/driver/lib64/
+      - /usr/local/Ascend/driver/version.info:/usr/local/Ascend/driver/version.info
+      - /etc/ascend_install.info:/etc/ascend_install.info
+    environment:
+      ASCEND_RT_VISIBLE_DEVICES: ${VLLM_EMBEDDING_GPU_DEVICE}
+
+  vllm-rerank:
+    image: ${VLLM_IMAGE}
+    restart: unless-stopped
+    command: --host 0.0.0.0 --port 8000 --model ${RERANK_MODEL_NAME} --pooler-config.task classify
+    ports:
+      - "${VLLM_RERANK_PORT}:8000"
+    shm_size: ${VLLM_ASCEND_SHM_SIZE}
+    devices:
+      - "/dev/davinci${VLLM_RERANK_GPU_DEVICE}:/dev/davinci${VLLM_RERANK_GPU_DEVICE}"
+      - "/dev/davinci_manager:/dev/davinci_manager"
+      - "/dev/devmm_svm:/dev/devmm_svm"
+      - "/dev/hisi_hdc:/dev/hisi_hdc"
+    volumes:
+      - /usr/local/dcmi:/usr/local/dcmi
+      - /usr/local/Ascend/driver/tools/hccn_tool:/usr/local/Ascend/driver/tools/hccn_tool
+      - /usr/local/bin/npu-smi:/usr/local/bin/npu-smi
+      - /usr/local/Ascend/driver/lib64/:/usr/local/Ascend/driver/lib64/
+      - /usr/local/Ascend/driver/version.info:/usr/local/Ascend/driver/version.info
+      - /etc/ascend_install.info:/etc/ascend_install.info
+    environment:
+      ASCEND_RT_VISIBLE_DEVICES: ${VLLM_RERANK_GPU_DEVICE}
+
+  vllm-image-embedding:
+    image: ${VLLM_IMAGE}
+    restart: unless-stopped
+    command: --host 0.0.0.0 --port 8000 --model ${VLLM_IMAGE_EMBEDDING_MODEL} --runner pooling --pooler-config.task embed
+    ports:
+      - "${VLLM_IMAGE_EMBEDDING_PORT}:8000"
+    shm_size: ${VLLM_ASCEND_SHM_SIZE}
+    devices:
+      - "/dev/davinci${VLLM_IMAGE_EMBEDDING_GPU_DEVICE}:/dev/davinci${VLLM_IMAGE_EMBEDDING_GPU_DEVICE}"
+      - "/dev/davinci_manager:/dev/davinci_manager"
+      - "/dev/devmm_svm:/dev/devmm_svm"
+      - "/dev/hisi_hdc:/dev/hisi_hdc"
+    volumes:
+      - /usr/local/dcmi:/usr/local/dcmi
+      - /usr/local/Ascend/driver/tools/hccn_tool:/usr/local/Ascend/driver/tools/hccn_tool
+      - /usr/local/bin/npu-smi:/usr/local/bin/npu-smi
+      - /usr/local/Ascend/driver/lib64/:/usr/local/Ascend/driver/lib64/
+      - /usr/local/Ascend/driver/version.info:/usr/local/Ascend/driver/version.info
+      - /etc/ascend_install.info:/etc/ascend_install.info
+    environment:
+      ASCEND_RT_VISIBLE_DEVICES: ${VLLM_IMAGE_EMBEDDING_GPU_DEVICE}

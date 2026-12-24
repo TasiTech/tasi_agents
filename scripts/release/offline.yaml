@@ -1,0 +1,13 @@
+# Configure intranet model endpoints after installing TASI Agents.
+database:
+  type: sqlite
+workspace:
+  base_path: /app/workspace
+knowledge_base:
+  db:
+    type: file
+  retrieval:
+    type: rt_keyword
+    top_k: 5
+llms: {}
+live_models: {}

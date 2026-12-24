@@ -1,0 +1,173 @@
+/* Workspace surfaces share the landing page's restrained enterprise styling.
+   Colors follow theme tokens so saved themes and dark mode remain usable. */
+.workspace-redesign .sidebar .ant-layout-sider-children {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+}
+
+.workspace-redesign .sidebar { box-shadow: none; }
+.workspace-redesign .sidebar-logo { min-height: 84px; padding: 20px 16px; gap: 10px; }
+.workspace-redesign .logo-icon:not(.has-image) { background: var(--accent); box-shadow: none; }
+.workspace-redesign .logo-icon { width: 36px; min-width: 36px; height: 36px; border-radius: 8px; }
+.workspace-redesign .logo-text { font-size: 15px; font-weight: 650; }
+.workspace-redesign .logo-sub { color: var(--text-muted); font-family: inherit; font-size: 10px; }
+.workspace-redesign .lang-toggle { padding-inline: 6px; border: 0; box-shadow: none; }
+.workspace-redesign .nav-section { padding: 14px 12px; }
+.workspace-redesign .nav-toolbar { float: right; padding: 0; }
+.workspace-redesign .nav-label { padding: 9px 12px 16px; font-weight: 500; letter-spacing: .08em; }
+.workspace-redesign .workspace-menu .ant-menu-item { width: 100%; margin-inline: 0; font-weight: 500; }
+.workspace-redesign .workspace-menu .ant-menu-item-selected { box-shadow: none; font-weight: 650; }
+.workspace-redesign .nav-icon { color: var(--text-secondary); background: transparent; border: 0; border-radius: 6px; }
+.workspace-redesign .workspace-menu .ant-menu-item:hover .nav-icon,
+.workspace-redesign .workspace-menu .ant-menu-item-selected .nav-icon { color: var(--accent); background: transparent; box-shadow: none; }
+.workspace-redesign .workspace-menu .ant-menu-item:nth-last-child(2) { margin-top: 24px; }
+.workspace-sidebar-footer { display: flex; align-items: center; gap: 10px; margin: 12px 20px 22px; padding-top: 18px; border-top: 1px solid var(--border); }
+.workspace-footer-mark { color: var(--accent); font-size: 20px; }
+.workspace-sidebar-footer strong, .workspace-sidebar-footer div > span { display: block; }
+.workspace-sidebar-footer strong { font-size: 12px; font-weight: 600; }
+.workspace-sidebar-footer div > span { margin-top: 4px; color: var(--text-muted); font-size: 11px; }
+.workspace-redesign.sidebar-collapsed .sidebar-logo { padding-inline: 12px; }
+.workspace-redesign.sidebar-collapsed .nav-section { padding-inline: 8px; }
+.workspace-redesign.sidebar-collapsed .nav-toolbar { float: none; }
+.workspace-redesign.sidebar-collapsed .workspace-sidebar-footer { justify-content: center; margin-inline: 12px; }
+.workspace-redesign.sidebar-collapsed .workspace-sidebar-footer div { display: none; }
+
+.workspace-redesign .page { padding: 0 32px 32px; }
+.workspace-redesign .page-header { display: flex; min-height: 84px; align-items: center; justify-content: space-between; gap: 16px; margin: 0 -32px 0; padding: 16px 32px; background: var(--bg-secondary); border-bottom: 1px solid var(--border); }
+.workspace-breadcrumb { display: flex; align-items: center; gap: 12px; color: var(--text-muted); font-size: 12px; }
+.workspace-breadcrumb strong { color: var(--text-secondary); font-weight: 500; }
+.workspace-redesign .user-summary .ant-avatar { color: var(--accent); background: var(--bg-tertiary); }
+.workspace-redesign .user-summary .ant-tag { color: var(--text-muted); padding: 0; border: 0; background: transparent; font-size: 10px; line-height: 14px; }
+.workspace-redesign .page-header-actions { gap: 20px; }
+.workspace-redesign .page-header-actions > .ant-btn { color: var(--text-secondary); border-color: var(--border); box-shadow: none; }
+.workspace-page-intro { display: flex; align-items: center; gap: 16px; padding: 30px 0 26px; }
+.workspace-page-icon { display: grid; flex: 0 0 46px; height: 46px; place-items: center; color: var(--accent); background: var(--bg-tertiary); border: 1px solid var(--border); border-radius: 10px; font-size: 22px; }
+.workspace-page-intro h1 { margin: 0; font-size: 25px; font-weight: 650; line-height: 1.4; }
+.workspace-page-intro p { margin: 5px 0 0; color: var(--text-secondary); font-size: 13px; line-height: 1.65; }
+
+/* Common controls and content hierarchy. */
+.workspace-redesign :is(label, h4) { font-weight: 500; letter-spacing: 0; text-transform: none; }
+.workspace-redesign h3 { font-weight: 600; line-height: 1.5; }
+.workspace-redesign :is(.card, .agent-card, .skill-card, .workflow-builder, .workflow-toolbar, .workflow-meta, .workflow-ai-designer, .chat-content-grid) { border-radius: var(--radius); box-shadow: var(--shadow); }
+.workspace-redesign .card { padding: 24px; }
+.workspace-redesign input:not(.ant-input):not([type="checkbox"]):not([type="radio"]):not([type="range"]),
+.workspace-redesign textarea:not(.ant-input),
+.workspace-redesign select { background: var(--bg-secondary); border-radius: 6px; font-size: 13px; }
+.workspace-redesign input::placeholder, .workspace-redesign textarea::placeholder { color: var(--text-muted); }
+.workspace-redesign button:not(.ant-btn) { font-weight: 500; }
+.workspace-redesign :is(.btn-primary, .btn-danger, .toolbar-row > button, .button-row > button, .tab-header > button, .row-actions > button, .agent-card-actions > button, .skill-card-actions > button) { border-radius: 6px; }
+.workspace-redesign button.btn-primary { color: var(--primary-button-text); background: var(--accent); border-color: var(--accent); box-shadow: none; }
+.workspace-redesign button.btn-primary:hover:not(:disabled) { color: var(--primary-button-text); background: var(--accent-strong); border-color: var(--accent-strong); }
+.workspace-redesign button.btn-danger { color: var(--danger); background: color-mix(in srgb, var(--danger) 6%, var(--bg-secondary)); border-color: color-mix(in srgb, var(--danger) 24%, var(--border)); }
+.workspace-redesign button:focus-visible, .workspace-redesign a:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+.workspace-redesign :is(.settings-form-grid, .task-form-grid, .agent-config-grid) { gap: 20px 24px; }
+.workspace-redesign :is(.section-title-row, .settings-card-header, .agent-config-head) { padding-bottom: 18px; border-bottom: 1px solid var(--border); margin-bottom: 20px; }
+.workspace-redesign .table-head { background: var(--surface-soft); color: var(--text-muted); font-weight: 500; }
+.workspace-redesign .row:not(.table-head):hover { background: var(--surface-soft); }
+.workspace-redesign :is(.soft-badge, .agent-card-tags span) { color: var(--text-secondary); background: var(--surface-soft); border-color: var(--border); font-weight: 400; }
+.workspace-redesign .tool-empty { padding: 36px 20px; color: var(--text-muted); background: var(--surface-soft); border: 1px dashed var(--border); border-radius: 8px; text-align: center; line-height: 1.7; }
+
+/* Section tabs repeat the landing page navigation's green underline. */
+.list-pagination { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 10px; margin-top: 20px; padding-top: 16px; border-top: 1px solid var(--border); color: var(--text-secondary); font-size: 13px; }
+.list-pagination .list-pagination-total { margin-right: auto; }
+.list-pagination label { display: flex; align-items: center; gap: 8px; margin: 0; }
+.list-pagination select { width: auto; min-width: 64px; }
+.list-pagination button { white-space: nowrap; }
+.history-results { min-width: 0; }
+
+.workspace-redesign .skill-tabs { display: flex; width: 100%; max-width: 100%; flex-wrap: wrap; gap: 0 22px; padding: 0; background: transparent; border: 0; border-bottom: 1px solid var(--border); border-radius: 0; }
+.workspace-redesign .skill-tabs button { min-height: 44px; padding: 10px 2px 12px; margin-bottom: -1px; white-space: nowrap; border: 0; border-bottom: 2px solid transparent; border-radius: 0; background: transparent; box-shadow: none; }
+.workspace-redesign .skill-tabs button.active { color: var(--accent); background: transparent; border-bottom-color: var(--accent); font-weight: 600; }
+.workspace-redesign .skill-tabs button:hover { border-color: transparent; border-bottom-color: var(--accent); }
+.workspace-redesign .knowledge-subtabs { margin-bottom: 22px; }
+.workspace-redesign .skills-page > .skill-tabs { display: none; }
+.workspace-redesign .settings-page { gap: 24px; }
+.workspace-redesign .settings-tabs { margin-bottom: 0; }
+.workspace-redesign .settings-save-row { padding-top: 20px; border-top: 1px solid var(--border); }
+.workspace-redesign .configured-model-strip { padding: 12px; background: var(--surface-soft); border-radius: 8px; }
+
+/* Agent and skill libraries. */
+.workspace-redesign .agent-card-grid { grid-template-columns: repeat(auto-fill, minmax(min(100%, 280px), 1fr)); gap: 20px; }
+.workspace-redesign .agent-card { padding: 24px; gap: 16px; }
+.workspace-redesign .agent-card-avatar { border-radius: 10px; background: var(--bg-tertiary); color: var(--accent); }
+.workspace-redesign :is(.agent-card:hover, .skill-card:hover, .skill-card.active) { transform: none; border-color: var(--border-active); box-shadow: 0 4px 16px color-mix(in srgb, var(--accent) 7%, transparent); }
+.workspace-redesign :is(.agent-card-actions, .skill-card-actions) { padding-top: 16px; border-top: 1px solid var(--border); }
+.workspace-redesign .agent-card-page-head h3 { font-size: 15px; color: var(--text-secondary); }
+.workspace-redesign .skills-grid { grid-template-columns: repeat(auto-fill, minmax(min(100%, 260px), 1fr)); gap: 20px; }
+.workspace-redesign .skill-card { padding: 24px; }
+.workspace-redesign .agent-config-panel { padding: 24px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--bg-secondary); }
+
+/* Documents, retrieval, and history use quiet inset surfaces. */
+.workspace-redesign .document-upload-row { padding: 20px; background: var(--surface-soft); border: 1px dashed var(--border-active); border-radius: 8px; }
+.workspace-redesign .document-list-toolbar { padding-block: 16px; }
+.workspace-redesign .kb-card-grid { grid-template-columns: repeat(auto-fill, minmax(min(100%, 300px), 1fr)); }
+.workspace-redesign :is(.kb-overview-band, .history-category-bar) { background: var(--surface-soft); box-shadow: none; }
+.workspace-redesign .history-session-card { border-radius: 8px; box-shadow: none; padding: 20px; }
+.workspace-redesign .history-category-item.active { background: var(--bg-tertiary); box-shadow: none; }
+.workspace-redesign .docs-content { padding: 32px 40px; }
+.workspace-redesign .docs-section-nav { background: var(--bg-secondary); box-shadow: none; border-radius: 8px; }
+.workspace-redesign .docs-section-button.active { color: var(--accent); background: var(--bg-tertiary); }
+.workspace-redesign .docs-content.markdown-content { line-height: 1.85; }
+
+/* Preserve the canvas geometry while refreshing the editing surfaces. */
+.workspace-redesign .workflow-page { gap: 16px; }
+.workspace-redesign :is(.workflow-toolbar, .workflow-meta, .workflow-ai-designer) { padding: 16px 20px; }
+.workspace-redesign .workflow-palette { background: var(--surface-soft); }
+.workspace-redesign .workflow-palette button { background: var(--bg-secondary); border-radius: 6px; }
+.workspace-redesign .workflow-canvas { background-image: radial-gradient(var(--border-active) .7px, transparent .7px); background-size: 22px 22px; }
+
+/* Chat fills the space below the shared account bar without page scrolling. */
+.workspace-redesign .page-chat { display: flex; flex-direction: column; overflow: hidden; padding-bottom: 24px; }
+.workspace-redesign .page-chat .page-header { flex: 0 0 auto; margin-bottom: 24px; }
+.workspace-redesign .workspace-chat-slot:not([hidden]) { flex: 1; min-height: 0; }
+.workspace-redesign .chat-workspace { height: 100%; gap: 16px; }
+.workspace-redesign .chat-session-bar { width: 100%; justify-content: flex-end; padding: 14px 18px; box-shadow: none; }
+.workspace-redesign .chat-header { min-height: 70px; }
+.workspace-redesign .chat-session-title { font-weight: 600; }
+.workspace-redesign .message.user { background: var(--bg-tertiary); border-color: var(--border); }
+.workspace-redesign .chat-input-composer textarea { background: var(--surface-soft); border-radius: 10px; }
+
+@media (min-width: 992px) {
+  .workspace-redesign:not(.sidebar-collapsed) .logo-copy { display: block; }
+  .workspace-redesign:not(.sidebar-collapsed) .nav-label { display: block; }
+}
+
+@media (max-width: 1180px) {
+  .workspace-redesign .page { padding-inline: 24px; }
+  .workspace-redesign .page-header { margin-inline: -24px; padding-inline: 24px; }
+  .workspace-redesign .page-chat { overflow: auto; }
+  .workspace-redesign .workspace-chat-slot:not([hidden]) { min-height: 600px; }
+}
+
+@media (max-width: 760px) {
+  .workspace-redesign .sidebar { position: sticky; top: 0; height: 100dvh; }
+  .workspace-redesign .page { padding: 0 16px 24px; }
+  .workspace-redesign .page-header { min-height: 72px; margin-inline: -16px; padding: 12px 16px; flex-wrap: wrap; gap: 12px; }
+  .workspace-redesign .page-header-actions { gap: 10px; }
+  .workspace-breadcrumb { gap: 8px; }
+  .workspace-page-intro { align-items: flex-start; gap: 12px; padding: 24px 0 20px; }
+  .workspace-page-intro h1 { font-size: 22px; }
+  .workspace-page-icon { flex-basis: 38px; height: 38px; font-size: 19px; }
+  .workspace-redesign :is(.card, .agent-card, .skill-card, .agent-config-panel) { padding: 18px; }
+  .workspace-redesign .skill-tabs { column-gap: 18px; }
+  .workspace-redesign :is(.settings-form-grid, .task-form-grid, .agent-config-grid) { gap: 16px; }
+  .workspace-redesign .docs-content { padding: 20px; }
+  .workspace-redesign .page-chat { display: block; overflow: visible; }
+  .workspace-redesign .chat-workspace { height: auto; overflow: visible; }
+  .workspace-redesign .chat-session-bar { padding: 12px; }
+  .workspace-redesign .history-session-card { padding: 14px; }
+  .workspace-redesign .document-upload-row { padding: 14px; }
+  .workspace-redesign :is(.agent-card-page-head, .skills-card-page-head, .settings-card-header) { flex-wrap: wrap; }
+}
+
+@media (max-width: 420px) {
+  .workspace-redesign .user-summary > div { display: none; }
+  .workspace-redesign .page-header-actions { gap: 8px; }
+  .workspace-redesign .page-header-actions > .ant-btn { padding-inline: 8px; }
+  .workspace-redesign .workspace-page-icon { display: none; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .workspace-redesign *, .workspace-redesign *::before, .workspace-redesign *::after { transition: none !important; animation: none !important; }
+}

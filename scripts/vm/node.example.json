@@ -1,0 +1,31 @@
+{
+  "bind": "192.0.2.10",
+  "port": 9743,
+  "state_dir": "/var/lib/tasi-node/state",
+  "runtimes": ["docker"],
+  "hypervisor": {
+    "template": "/var/lib/libvirt/images/templates/v1/agent.raw",
+    "template_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+    "disk_dir": "/var/lib/libvirt/images/tasi",
+    "vcpus": 2,
+    "memory_mib": 4096,
+    "data_gib": 10
+  },
+  "resource_caps": {
+    "vcpus": 2,
+    "memory_mib": 4096,
+    "data_gib": 10
+  },
+  "limits": {
+    "max_vms": 4,
+    "max_starting": 2,
+    "max_sessions": 2,
+    "max_pending": 8,
+    "max_total_pending": 64,
+    "queue_timeout": 300,
+    "run_seconds": 1800,
+    "lease_seconds": 90,
+    "cancel_grace": 60,
+    "idle_seconds": 900
+  }
+}

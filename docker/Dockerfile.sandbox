@@ -1,0 +1,16 @@
+# Build separately from the API: docker build -f docker/Dockerfile.sandbox -t tasi-sandbox:latest .
+FROM python:3.12-slim-bookworm
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates git curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && python -m pip install --no-cache-dir uv
+
+ENV HOME=/workspace/.home \
+    UV_CACHE_DIR=/workspace/.home/.cache/uv \
+    PIP_CACHE_DIR=/workspace/.home/.cache/pip \
+    PYTHONUNBUFFERED=1
+WORKDIR /workspace
+# The control plane selects a numeric UID matching its host execution directory.
+USER 65534:65534
+CMD ["/bin/sh"]

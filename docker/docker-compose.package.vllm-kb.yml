@@ -1,0 +1,32 @@
+version: "3.3"
+
+services:
+  vllm-embedding:
+    image: ${VLLM_IMAGE}
+    restart: unless-stopped
+    command: --host 0.0.0.0 --port 8000 --model ${EMBEDDING_MODEL_NAME} --pooler-config.task embed
+    ports:
+      - "${VLLM_EMBEDDING_PORT}:8000"
+    ipc: host
+    environment:
+      NVIDIA_VISIBLE_DEVICES: ${VLLM_EMBEDDING_GPU_DEVICE}
+
+  vllm-rerank:
+    image: ${VLLM_IMAGE}
+    restart: unless-stopped
+    command: --host 0.0.0.0 --port 8000 --model ${RERANK_MODEL_NAME} --pooler-config.task classify
+    ports:
+      - "${VLLM_RERANK_PORT}:8000"
+    ipc: host
+    environment:
+      NVIDIA_VISIBLE_DEVICES: ${VLLM_RERANK_GPU_DEVICE}
+
+  vllm-image-embedding:
+    image: ${VLLM_IMAGE}
+    restart: unless-stopped
+    command: --host 0.0.0.0 --port 8000 --model ${VLLM_IMAGE_EMBEDDING_MODEL} --runner pooling --pooler-config.task embed
+    ports:
+      - "${VLLM_IMAGE_EMBEDDING_PORT}:8000"
+    ipc: host
+    environment:
+      NVIDIA_VISIBLE_DEVICES: ${VLLM_IMAGE_EMBEDDING_GPU_DEVICE}

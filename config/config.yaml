@@ -1,0 +1,141 @@
+# config.yaml stores application defaults. Deployment/runtime wiring such as
+# Docker image tags, host ports, and inter-container service URLs belongs in
+# .env / .env.example.
+workspace:
+  base_path: workspace
+log:
+  log_level: DEBUG
+  log_path: workspace/log
+database:
+  type: sqlite
+  sqlite:
+    db_path: workspace/database.db
+  redis:
+    host: localhost
+    port: 6379
+    password: ""
+    max_connections: 20
+    db: 0
+asr:
+  type: qwen-asr-realtime
+  api_key: sk-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+  model: qwen3-asr-flash-realtime
+  vad_silence_ms: 800
+  audio_format: pcm
+  sample_rate: 16000
+  base_url: wss://dashscope.aliyuncs.com/api-ws/v1/realtime
+tts:
+  type: qwen-tts-realtime
+  api_key: sk-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+  base_url: wss://dashscope.aliyuncs.com/api-ws/v1/realtime
+  model: qwen3-tts-flash-realtime
+  mode: commit
+  voice: Cherry
+  cantonese_model: qwen3-tts-flash-realtime
+  cantonese_voice: Kiki
+  aformat: pcm
+  volume: 70
+  speech_rate: 1.0
+  pitch_rate: 0.0
+  sample_rate: 16000
+  channels: 1
+  format: pcm
+  record_audio: true
+llms:
+  deepseek-chat:
+    vendor: deepseek
+    base_url: https://api.deepseek.com/v1
+    api_key: sk-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+live_models:
+  deepseek-chat:
+    vendor: deepseek
+    base_url: https://api.deepseek.com/v1
+    api_key: sk-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+default_live_model: deepseek-chat
+memory:
+  backend: file
+  top_k: 5
+cron:
+  timezone: Asia/Shanghai
+  poll_interval_seconds: 1.0
+knowledge_base:
+  server_url: http://127.0.0.1:10706/kb
+  db:
+    type: file
+  retrieval:
+    type: rt_hybrid
+    top_k: 3
+    threshold: 0.1
+embedding:
+  model_name: ""
+  params:
+    base_url: ""
+    api_key: ""
+    batch_size: 20
+    timeout: 60
+image:
+  model_name: ""
+  params:
+    base_url: ""
+    endpoint: ""
+    api_key: ""
+    embedding_dim: 2048
+    api_format: ""
+    timeout: 60
+rerank:
+  model_name: ""
+  params:
+    base_url: ""
+    api_key: ""
+    timeout: 60
+document:
+  parser:
+    type: mineru
+    image_mode: parser
+    mineru:
+      backend: pipeline
+      server_url: ""
+    paddleocr:
+      mode: server
+      vl_rec_backend: vllm-server
+      vl_rec_server_url: "http://localhost:15555/v1"
+      vl_rec_model_name: PaddleOCR-VL-0.9B
+      vl_rec_api_model_name: ""
+      vl_rec_api_key: ""
+      vl_rec_max_concurrency: ""
+      device: ""
+      pipeline_version: ""
+      vl_rec_model_dir: ""
+      layout_detection_model_dir: ""
+      require_local_models: false
+      idle_timeout_seconds: 300
+      cache_home: ""
+      use_layout_detection: true
+      use_doc_orientation_classify: false
+      use_doc_unwarping: false
+      use_chart_recognition: false
+      use_seal_recognition: false
+      use_ocr_for_image_block: false
+      extra_args: []
+  index_images: true
+  image_caption:
+    enabled: false
+    source: auto
+    model_name: ""
+    params:
+      base_url: ""
+      endpoint: ""
+      api_key: ""
+      timeout: 60
+      max_tokens: 512
+      parser_json_max_chars: 1200
+      prompt: ""
+  doc_store_mode: local
+  chunk_mode: markdown
+  chunk_size: 500
+  chunk_overlap: 50
+  engine_file_size: 1073741824
+  engine_page_size: 9999
+  max_page_size: 100
+  marker_engine_bs: 4
+  pic_width: 336

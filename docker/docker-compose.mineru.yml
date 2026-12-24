@@ -1,0 +1,42 @@
+version: "3.8"
+
+services:
+  mineru-openai-server:
+    image: ${VLLM_IMAGE:-vllm-runtime:v0.21.0}
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.vllm-runtime
+      args:
+        VLLM_BASE_IMAGE: ${VLLM_BASE_IMAGE:-vllm/vllm-openai:v0.21.0}
+        PIP_INDEX_URL: ${PIP_INDEX_URL:-https://pypi.tuna.tsinghua.edu.cn/simple}
+        MINERU_MODEL_DOWNLOAD_SOURCE: ${MINERU_MODEL_DOWNLOAD_SOURCE:-modelscope}
+    restart: unless-stopped
+    environment:
+      MINERU_MODEL_SOURCE: local
+      NVIDIA_VISIBLE_DEVICES: ${MINERU_GPU_DEVICE:-0}
+    entrypoint: ["mineru-openai-server"]
+    command: --host 0.0.0.0 --port 30000
+    ports:
+      - "${MINERU_OPENAI_PORT:-30000}:30000"
+    ipc: host
+    ulimits:
+      memlock: -1
+      stack: 67108864
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost:30000/health || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["${MINERU_GPU_DEVICE:-0}"]
+              capabilities: [gpu]
+
+  api:
+    environment:
+      MINERU_BACKEND: vlm-http-client
+      MINERU_SERVER_URL: ${MINERU_SERVER_URL:-http://mineru-openai-server:30000}

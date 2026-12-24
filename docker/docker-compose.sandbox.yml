@@ -1,0 +1,18 @@
+# Local development only. Use the package scripts to validate loopback and
+# explicit development settings before connecting a LOCAL Linux Docker engine.
+# SANDBOX_HOST_WORKSPACE_BASE must be the absolute host path corresponding to
+# the API's /app/workspace bind mount in docker-compose.yml.
+version: "3.3"
+
+services:
+  api:
+    labels:
+      com.tasi-agents.local-docker: "${TASI_LOCAL_DOCKER_APPROVED:?Run startup.sh --local-dev --docker-sandbox}"
+    environment:
+      TASI_REQUIRE_VM: "${TASI_REQUIRE_VM:?Explicit local development mode required}"
+      TASI_ALLOW_LOCAL_EXECUTION: "${TASI_ALLOW_LOCAL_EXECUTION:?Explicit local development mode required}"
+      TASI_SANDBOX_HOST_WORKSPACE_BASE: ${SANDBOX_HOST_WORKSPACE_BASE:?Set the absolute host workspace directory}
+      TASI_SANDBOX_REQUIRE_ISOLATION: "true"
+      DOCKER_HOST: unix:///var/run/docker.sock
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock

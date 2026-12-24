@@ -1,0 +1,46 @@
+version: "3.3"
+
+services:
+  vllm-asr:
+    image: ${VLLM_IMAGE}
+    restart: unless-stopped
+    command: --host 0.0.0.0 --port 8000 --model ${VLLM_ASR_MODEL}
+    ports:
+      - "${VLLM_ASR_PORT}:8000"
+    shm_size: ${VLLM_ASCEND_SHM_SIZE}
+    devices:
+      - "/dev/davinci${VLLM_ASR_GPU_DEVICE}:/dev/davinci${VLLM_ASR_GPU_DEVICE}"
+      - "/dev/davinci_manager:/dev/davinci_manager"
+      - "/dev/devmm_svm:/dev/devmm_svm"
+      - "/dev/hisi_hdc:/dev/hisi_hdc"
+    volumes:
+      - /usr/local/dcmi:/usr/local/dcmi
+      - /usr/local/Ascend/driver/tools/hccn_tool:/usr/local/Ascend/driver/tools/hccn_tool
+      - /usr/local/bin/npu-smi:/usr/local/bin/npu-smi
+      - /usr/local/Ascend/driver/lib64/:/usr/local/Ascend/driver/lib64/
+      - /usr/local/Ascend/driver/version.info:/usr/local/Ascend/driver/version.info
+      - /etc/ascend_install.info:/etc/ascend_install.info
+    environment:
+      ASCEND_RT_VISIBLE_DEVICES: ${VLLM_ASR_GPU_DEVICE}
+
+  vllm-tts:
+    image: ${VLLM_IMAGE}
+    restart: unless-stopped
+    command: --host 0.0.0.0 --port 8000 --model ${VLLM_TTS_MODEL}
+    ports:
+      - "${VLLM_TTS_PORT}:8000"
+    shm_size: ${VLLM_ASCEND_SHM_SIZE}
+    devices:
+      - "/dev/davinci${VLLM_TTS_GPU_DEVICE}:/dev/davinci${VLLM_TTS_GPU_DEVICE}"
+      - "/dev/davinci_manager:/dev/davinci_manager"
+      - "/dev/devmm_svm:/dev/devmm_svm"
+      - "/dev/hisi_hdc:/dev/hisi_hdc"
+    volumes:
+      - /usr/local/dcmi:/usr/local/dcmi
+      - /usr/local/Ascend/driver/tools/hccn_tool:/usr/local/Ascend/driver/tools/hccn_tool
+      - /usr/local/bin/npu-smi:/usr/local/bin/npu-smi
+      - /usr/local/Ascend/driver/lib64/:/usr/local/Ascend/driver/lib64/
+      - /usr/local/Ascend/driver/version.info:/usr/local/Ascend/driver/version.info
+      - /etc/ascend_install.info:/etc/ascend_install.info
+    environment:
+      ASCEND_RT_VISIBLE_DEVICES: ${VLLM_TTS_GPU_DEVICE}

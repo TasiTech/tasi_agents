@@ -1,0 +1,78 @@
+version: "3.8"
+
+services:
+  api:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.api
+    restart: unless-stopped
+    env_file:
+      - path: ../.env
+        required: false
+    environment:
+      CONFIG_FILE: ${CONFIG_FILE:-config/config.yaml}
+      RUNTIME_ROOT: /app
+      WORKSPACE_BASE_PATH: ${WORKSPACE_BASE_PATH:-workspace}
+      TASI_REQUIRE_VM: "${TASI_REQUIRE_VM:-true}"
+      TASI_ALLOW_LOCAL_EXECUTION: "${TASI_ALLOW_LOCAL_EXECUTION:-false}"
+      LOG_LEVEL: ${LOG_LEVEL:-}
+      LOG_PATH: ${LOG_PATH:-}
+      MINERU_BACKEND: ${MINERU_BACKEND:-pipeline}
+      MINERU_SERVER_URL: ${MINERU_SERVER_URL:-}
+      EMBEDDING_MODEL_NAME: ${EMBEDDING_MODEL_NAME:-}
+      EMBEDDING_BASE_URL: ${EMBEDDING_BASE_URL:-}
+      EMBEDDING_API_KEY: ${EMBEDDING_API_KEY:-}
+      EMBEDDING_PARAMS: "${EMBEDDING_PARAMS:-}"
+      EMBEDDING_TIMEOUT: ${EMBEDDING_TIMEOUT:-}
+      EMBEDDING_BATCH_SIZE: ${EMBEDDING_BATCH_SIZE:-}
+      IMAGE_MODEL_NAME: ${IMAGE_MODEL_NAME:-}
+      IMAGE_BASE_URL: ${IMAGE_BASE_URL:-}
+      IMAGE_ENDPOINT: ${IMAGE_ENDPOINT:-}
+      IMAGE_API_KEY: ${IMAGE_API_KEY:-}
+      IMAGE_PARAMS: "${IMAGE_PARAMS:-}"
+      IMAGE_EMBEDDING_DIM: ${IMAGE_EMBEDDING_DIM:-}
+      IMAGE_TIMEOUT: ${IMAGE_TIMEOUT:-}
+      IMAGE_API_FORMAT: ${IMAGE_API_FORMAT:-}
+      DOCUMENT_INDEX_IMAGES: ${DOCUMENT_INDEX_IMAGES:-}
+      DOCUMENT_IMAGE_CAPTION_ENABLED: ${DOCUMENT_IMAGE_CAPTION_ENABLED:-}
+      DOCUMENT_IMAGE_CAPTION_MODEL: ${DOCUMENT_IMAGE_CAPTION_MODEL:-}
+      DOCUMENT_IMAGE_CAPTION_BASE_URL: ${DOCUMENT_IMAGE_CAPTION_BASE_URL:-}
+      DOCUMENT_IMAGE_CAPTION_ENDPOINT: ${DOCUMENT_IMAGE_CAPTION_ENDPOINT:-}
+      DOCUMENT_IMAGE_CAPTION_API_KEY: ${DOCUMENT_IMAGE_CAPTION_API_KEY:-}
+      DOCUMENT_IMAGE_CAPTION_TIMEOUT: ${DOCUMENT_IMAGE_CAPTION_TIMEOUT:-}
+      DOCUMENT_IMAGE_CAPTION_PROMPT: ${DOCUMENT_IMAGE_CAPTION_PROMPT:-}
+      RERANK_MODEL_NAME: ${RERANK_MODEL_NAME:-}
+      RERANK_BASE_URL: ${RERANK_BASE_URL:-}
+      RERANK_API_KEY: ${RERANK_API_KEY:-}
+      RERANK_PARAMS: "${RERANK_PARAMS:-}"
+      RERANK_TIMEOUT: ${RERANK_TIMEOUT:-}
+      ASR_TYPE: ${ASR_TYPE:-}
+      ASR_BASE_URL: ${ASR_BASE_URL:-}
+      ASR_API_KEY: ${ASR_API_KEY:-}
+      ASR_MODEL: ${ASR_MODEL:-}
+      TTS_TYPE: ${TTS_TYPE:-}
+      TTS_BASE_URL: ${TTS_BASE_URL:-}
+      TTS_API_KEY: ${TTS_API_KEY:-}
+      TTS_MODEL: ${TTS_MODEL:-}
+      TTS_VOICE: ${TTS_VOICE:-}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "127.0.0.1:${API_PORT:-10706}:10706"
+    volumes:
+      - ../config:/app/config
+      - ../workspace:/app/workspace
+      - ../data:/app/data
+      - ../log:/app/log
+
+  webui:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.webui
+    restart: unless-stopped
+    depends_on:
+      - api
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "127.0.0.1:${WEBUI_PORT:-8501}:8501"

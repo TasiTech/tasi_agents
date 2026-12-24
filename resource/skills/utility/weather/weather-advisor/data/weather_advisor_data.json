@@ -1,0 +1,12 @@
+{
+  "records": [
+    {
+      "timestamp": "2026-04-09T16:33:31.357665",
+      "command": "now",
+      "input": "--city Beijing",
+      "status": "completed"
+    }
+  ],
+  "created": "2026-04-09T16:33:31.357665",
+  "tool": "weather-advisor"
+}

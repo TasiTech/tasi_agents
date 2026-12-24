@@ -1,0 +1,22 @@
+version: "3.3"
+
+services:
+  vllm-asr:
+    image: ${VLLM_IMAGE}
+    restart: unless-stopped
+    command: --host 0.0.0.0 --port 8000 --model ${VLLM_ASR_MODEL}
+    ports:
+      - "${VLLM_ASR_PORT}:8000"
+    ipc: host
+    environment:
+      NVIDIA_VISIBLE_DEVICES: ${VLLM_ASR_GPU_DEVICE}
+
+  vllm-tts:
+    image: ${VLLM_IMAGE}
+    restart: unless-stopped
+    command: --host 0.0.0.0 --port 8000 --model ${VLLM_TTS_MODEL}
+    ports:
+      - "${VLLM_TTS_PORT}:8000"
+    ipc: host
+    environment:
+      NVIDIA_VISIBLE_DEVICES: ${VLLM_TTS_GPU_DEVICE}

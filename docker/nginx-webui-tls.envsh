@@ -1,0 +1,16 @@
+#!/bin/sh
+
+export NGINX_LOCAL_RESOLVERS="${NGINX_LOCAL_RESOLVERS:-127.0.0.11}"
+export WEBUI_TLS_LISTEN=""
+export WEBUI_TLS_CONFIG=""
+
+if [ "${WEBUI_TLS_ENABLED:-false}" = "true" ]; then
+    if [ ! -s /run/tasi-webui/cert.pem ] || [ ! -s /run/tasi-webui/key.pem ]; then
+        echo "WebUI TLS requires the mounted certificate and private key." >&2
+        exit 1
+    fi
+    export WEBUI_TLS_LISTEN=" ssl"
+    export WEBUI_TLS_CONFIG='ssl_certificate /run/tasi-webui/cert.pem;
+    ssl_certificate_key /run/tasi-webui/key.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;'
+fi

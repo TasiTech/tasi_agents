@@ -1,0 +1,4 @@
+interface:
+  display_name: "Solution Doc Generator"
+  short_description: "把项目背景与需求整理成可交付的方案文档，并可生成 Word / PPT 文件"
+  default_prompt: "Use $solution-doc-generator to turn project background, pain points, goals, scope, milestones, and risks into a consulting-style solution document, then optionally render it to DOCX or PPTX."

@@ -1,0 +1,27 @@
+[Unit]
+Description=TASI per-session execution service
+Requires=docker.service
+After=docker.service
+RequiresMountsFor=/var/lib/tasi-guest
+ConditionVirtualization=kvm
+ConditionPathIsMountPoint=/var/lib/tasi-guest
+
+[Service]
+Type=simple
+User=root
+UMask=0077
+EnvironmentFile=/etc/tasi-vm-guest.conf
+ExecStartPre=/usr/bin/findmnt --noheadings --source /dev/vdb --mountpoint /var/lib/tasi-guest --types ext4 --options nodev,nosuid
+ExecStart=/usr/bin/python3 -I /opt/tasi-vm/guest.py
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/tasi-guest
+PrivateTmp=yes
+NoNewPrivileges=yes
+KillMode=control-group
+TimeoutStopSec=15s
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

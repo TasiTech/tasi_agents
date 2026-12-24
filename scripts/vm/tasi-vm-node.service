@@ -1,0 +1,33 @@
+[Unit]
+Description=TASI private KVM execution node
+Wants=network-online.target
+After=network-online.target libvirtd.service virtqemud.socket
+RequiresMountsFor=/var/lib/libvirt/images/templates /var/lib/libvirt/images/tasi
+
+[Service]
+Type=simple
+User=tasi-node
+Group=tasi-node
+SupplementaryGroups=libvirt
+UMask=0077
+WorkingDirectory=/opt/tasi-node
+Environment=PYTHONPATH=/opt/tasi-node/src/agent
+Environment=PYTHONSAFEPATH=1
+Environment=PYTHONNOUSERSITE=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=TASI_VM_CA=/etc/tasi-node/client-ca.pem
+Environment=TASI_VM_CERT=/etc/tasi-node/node.pem
+Environment=TASI_VM_KEY=/etc/tasi-node/node.key
+ExecStart=/usr/bin/python3 -m vm.server /etc/tasi-node/node.json
+StateDirectory=tasi-node
+StateDirectoryMode=0700
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/libvirt/images/tasi
+PrivateTmp=yes
+NoNewPrivileges=yes
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

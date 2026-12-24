@@ -1,0 +1,26 @@
+version: "3.3"
+
+services:
+  mineru-openai-server:
+    image: ${VLLM_IMAGE}
+    restart: unless-stopped
+    environment:
+      MINERU_MODEL_SOURCE: local
+      ASCEND_RT_VISIBLE_DEVICES: ${MINERU_GPU_DEVICE}
+    entrypoint: ["mineru-openai-server"]
+    command: --host 0.0.0.0 --port 30000
+    ports:
+      - "${MINERU_OPENAI_PORT}:30000"
+    shm_size: ${VLLM_ASCEND_SHM_SIZE}
+    devices:
+      - "/dev/davinci${MINERU_GPU_DEVICE}:/dev/davinci${MINERU_GPU_DEVICE}"
+      - "/dev/davinci_manager:/dev/davinci_manager"
+      - "/dev/devmm_svm:/dev/devmm_svm"
+      - "/dev/hisi_hdc:/dev/hisi_hdc"
+    volumes:
+      - /usr/local/dcmi:/usr/local/dcmi
+      - /usr/local/Ascend/driver/tools/hccn_tool:/usr/local/Ascend/driver/tools/hccn_tool
+      - /usr/local/bin/npu-smi:/usr/local/bin/npu-smi
+      - /usr/local/Ascend/driver/lib64/:/usr/local/Ascend/driver/lib64/
+      - /usr/local/Ascend/driver/version.info:/usr/local/Ascend/driver/version.info
+      - /etc/ascend_install.info:/etc/ascend_install.info

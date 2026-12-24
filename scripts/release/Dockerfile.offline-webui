@@ -1,0 +1,6 @@
+ARG SOURCE_IMAGE
+FROM ${SOURCE_IMAGE}
+COPY nginx-webui.conf.template /etc/nginx/templates/default.conf.template
+COPY nginx-webui-tls.envsh /docker-entrypoint.d/18-tasi-webui-tls.envsh
+RUN chmod 755 /docker-entrypoint.d/18-tasi-webui-tls.envsh
+ENV API_UPSTREAM=api:10706 NGINX_ENTRYPOINT_LOCAL_RESOLVERS=1

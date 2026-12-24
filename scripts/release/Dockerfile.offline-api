@@ -1,0 +1,16 @@
+# Only for repackaging a trusted TASI API image. A fresh final image keeps
+# the previous deployment's config, environment and layer history out of docker save.
+ARG SOURCE_IMAGE
+FROM ${SOURCE_IMAGE} AS clean
+USER root
+RUN python -I -B -c "import shutil, pathlib; [shutil.rmtree(p) for p in map(pathlib.Path, ['/app/config', '/app/workspace', '/app/data', '/app/log']) if p.exists()]"
+COPY offline.yaml /app/config/config.yaml
+
+FROM scratch
+COPY --from=clean / /
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1 \
+    RUNTIME_ROOT=/app PYTHONPATH=/app:/app/src \
+    PATH=/opt/venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+WORKDIR /app
+EXPOSE 10706
+CMD ["python", "-m", "uvicorn", "src.app:app", "--host", "0.0.0.0", "--port", "10706", "--proxy-headers", "--forwarded-allow-ips", "*"]

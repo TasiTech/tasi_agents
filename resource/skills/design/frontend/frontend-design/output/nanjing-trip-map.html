@@ -1,0 +1,562 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>五一北京到南京 5 日游行程地图</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+    <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+    <script src="https://unpkg.com/lucide@latest/dist/umd/lucide.js"></script>
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Noto+Serif+SC:wght@400;600;700&family=Noto+Sans+SC:wght@300;400;500;700&display=swap');
+        
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+        }
+        
+        body {
+            font-family: 'Noto Sans SC', sans-serif;
+            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+            min-height: 100vh;
+        }
+        
+        .serif {
+            font-family: 'Noto Serif SC', serif;
+        }
+        
+        .gradient-bg {
+            background: linear-gradient(135deg, #f093fb 0%, #f5576c 100%);
+        }
+        
+        .card-gradient {
+            background: linear-gradient(135deg, #ffffff 0%, #f8f9ff 100%);
+        }
+        
+        .day-card {
+            transition: all 0.3s cubic-bezier(0.4, 0, 0.2, 1);
+        }
+        
+        .day-card:hover {
+            transform: translateY(-4px);
+            box-shadow: 0 20px 40px rgba(0, 0, 0, 0.15);
+        }
+        
+        .map-marker {
+            animation: bounce 2s infinite;
+        }
+        
+        @keyframes bounce {
+            0%, 100% { transform: translateY(0); }
+            50% { transform: translateY(-10px); }
+        }
+        
+        .route-line {
+            stroke-dasharray: 10;
+            animation: dash 30s linear infinite;
+        }
+        
+        @keyframes dash {
+            to { stroke-dashoffset: -1000; }
+        }
+        
+        .btn-primary {
+            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+            transition: all 0.3s ease;
+        }
+        
+        .btn-primary:hover {
+            transform: translateY(-2px);
+            box-shadow: 0 10px 20px rgba(102, 126, 234, 0.4);
+        }
+        
+        .scroll-smooth {
+            scroll-behavior: smooth;
+        }
+        
+        .fade-in {
+            animation: fadeIn 0.6s ease-in;
+        }
+        
+        @keyframes fadeIn {
+            from { opacity: 0; transform: translateY(20px); }
+            to { opacity: 1; transform: translateY(0); }
+        }
+        
+        .timeline-item::before {
+            content: '';
+            position: absolute;
+            left: -8px;
+            top: 0;
+            width: 16px;
+            height: 16px;
+            border-radius: 50%;
+            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+            border: 3px solid white;
+        }
+        
+        .glass-effect {
+            background: rgba(255, 255, 255, 0.1);
+            backdrop-filter: blur(10px);
+            border: 1px solid rgba(255, 255, 255, 0.2);
+        }
+    </style>
+</head>
+<body>
+    <div id="root"></div>
+    
+    <script type="text/babel">
+        const { useState, useEffect } = React;
+        const { MapPin, Train, Hotel, Utensils, Camera, Clock, Calendar, Ticket, ExternalLink, Star, Info, ChevronDown, ChevronUp } = lucide;
+        
+        const itineraryData = {
+            title: "五一北京到南京 5 日游",
+            subtitle: "历史文化 × 美食体验 × 城市风光",
+            dates: "2026 年 5 月 1 日 - 5 月 5 日",
+            travelers: 3,
+            days: [
+                {
+                    day: 1,
+                    date: "5 月 1 日",
+                    title: "初探金陵",
+                    color: "from-red-400 to-pink-500",
+                    icon: "🚄",
+                    activities: [
+                        { time: "07:30", title: "北京南站出发", type: "transport", desc: "乘坐高铁 G1/G3/G5 次", duration: "3.5-4 小时" },
+                        { time: "11:30", title: "抵达南京南站", type: "transport", desc: "前往酒店办理入住", duration: "" },
+                        { time: "12:30", title: "午餐", type: "food", desc: "南京大牌档 / 小厨娘淮扬菜", duration: "1 小时" },
+                        { time: "14:30", title: "中山陵", type: "attraction", desc: "孙中山先生陵墓，登顶俯瞰南京", duration: "2-3 小时", fee: "免费" },
+                        { time: "18:00", title: "夫子庙秦淮河", type: "attraction", desc: "夜游秦淮河，品尝秦淮八绝", duration: "3 小时", fee: "免费 (游船¥80)" },
+                        { time: "21:00", title: "返回酒店", type: "hotel", desc: "新街口/夫子庙区域", duration: "" }
+                    ],
+                    locations: [{ name: "北京南站", lat: 39.865, lng: 116.378 }, { name: "南京南站", lat: 31.971, lng: 118.797 }, { name: "中山陵", lat: 32.057, lng: 118.846 }, { name: "夫子庙", lat: 32.020, lng: 118.788 }]
+                },
+                {
+                    day: 2,
+                    date: "5 月 2 日",
+                    title: "历史人文",
+                    color: "from-blue-400 to-indigo-500",
+                    icon: "🏛️",
+                    activities: [
+                        { time: "08:30", title: "总统府", type: "attraction", desc: "中国近代史遗址博物馆", duration: "2-3 小时", fee: "¥35" },
+                        { time: "11:30", title: "1912 街区午餐", type: "food", desc: "南京精菜馆 / 江南灶", duration: "1 小时" },
+                        { time: "13:30", title: "南京博物院", type: "attraction", desc: "中国三大博物馆之一", duration: "3-4 小时", fee: "免费" },
+                        { time: "17:30", title: "老门东", type: "attraction", desc: "历史文化街区，品尝地道小吃", duration: "3 小时", fee: "免费" }
+                    ],
+                    locations: [{ name: "总统府", lat: 32.044, lng: 118.796 }, { name: "南京博物院", lat: 32.039, lng: 118.827 }, { name: "老门东", lat: 32.012, lng: 118.789 }]
+                },
+                {
+                    day: 3,
+                    date: "5 月 3 日",
+                    title: "六朝古刹",
+                    color: "from-green-400 to-teal-500",
+                    icon: "🏯",
+                    activities: [
+                        { time: "08:30", title: "明孝陵", type: "attraction", desc: "明太祖朱元璋陵墓，石象路", duration: "2.5 小时", fee: "¥70" },
+                        { time: "11:00", title: "美龄宫", type: "attraction", desc: "远东第一别墅", duration: "1 小时", fee: "¥30" },
+                        { time: "14:30", title: "南京城墙", type: "attraction", desc: "台城段，俯瞰玄武湖", duration: "1.5 小时", fee: "¥30" },
+                        { time: "16:00", title: "鸡鸣寺", type: "attraction", desc: "南京最古老梵刹", duration: "1 小时", fee: "¥10" },
+                        { time: "17:30", title: "玄武湖", type: "attraction", desc: "日落观赏，湖光山色", duration: "2 小时", fee: "免费" }
+                    ],
+                    locations: [{ name: "明孝陵", lat: 32.057, lng: 118.839 }, { name: "美龄宫", lat: 32.053, lng: 118.842 }, { name: "南京城墙", lat: 32.064, lng: 118.796 }, { name: "鸡鸣寺", lat: 32.065, lng: 118.795 }, { name: "玄武湖", lat: 32.072, lng: 118.789 }]
+                },
+                {
+                    day: 4,
+                    date: "5 月 4 日",
+                    title: "文化休闲",
+                    color: "from-purple-400 to-pink-500",
+                    icon: "🌸",
+                    activities: [
+                        { time: "09:00", title: "牛首山", type: "attraction", desc: "佛顶宫，佛教文化圣地", duration: "3-4 小时", fee: "¥98" },
+                        { time: "15:00", title: "颐和路公馆区", type: "attraction", desc: "民国公馆建筑群", duration: "1.5 小时", fee: "免费" },
+                        { time: "16:30", title: "先锋书店", type: "attraction", desc: "中国最美书店", duration: "1.5 小时", fee: "免费" },
+                        { time: "18:00", title: "新街口", type: "shopping", desc: "购物商圈，美食广场", duration: "3 小时", fee: "" }
+                    ],
+                    locations: [{ name: "牛首山", lat: 31.914, lng: 118.747 }, { name: "颐和路", lat: 32.060, lng: 118.770 }, { name: "先锋书店", lat: 32.053, lng: 118.773 }, { name: "新街口", lat: 32.039, lng: 118.783 }]
+                },
+                {
+                    day: 5,
+                    date: "5 月 5 日",
+                    title: "返程",
+                    color: "from-orange-400 to-red-500",
+                    icon: "🎁",
+                    activities: [
+                        { time: "08:30", title: "大屠杀纪念馆", type: "attraction", desc: "侵华日军南京大屠杀遇难同胞纪念馆", duration: "2-3 小时", fee: "免费" },
+                        { time: "11:30", title: "购买特产", type: "shopping", desc: "盐水鸭、雨花茶、云锦", duration: "1 小时" },
+                        { time: "14:00", title: "前往南京南站", type: "transport", desc: "准备返程", duration: "" },
+                        { time: "15:00", title: "高铁返程", type: "transport", desc: "返回北京南站", duration: "3.5-4 小时" }
+                    ],
+                    locations: [{ name: "大屠杀纪念馆", lat: 32.035, lng: 118.743 }, { name: "南京南站", lat: 31.971, lng: 118.797 }]
+                }
+            ],
+            bookingLinks: {
+                train: [
+                    { name: "12306 官网", url: "https://www.12306.cn", desc: "官方购票平台" },
+                    { name: "携程火车票", url: "https://trains.ctrip.com", desc: "第三方平台" },
+                    { name: "飞猪火车票", url: "https://trips.fliggy.com", desc: "阿里旗下" }
+                ],
+                hotel: [
+                    { name: "携程酒店", url: "https://hotels.ctrip.com", desc: "高星酒店推荐" },
+                    { name: "Booking.com", url: "https://www.booking.com", desc: "国际平台" },
+                    { name: "美团酒店", url: "https://hotel.meituan.com", desc: "性价比选择" }
+                ],
+                attraction: [
+                    { name: "南京博物院预约", url: "https://www.njmuseum.com", desc: "提前 7 天预约" },
+                    { name: "中山陵预约", url: "https://www.zsl.org.cn", desc: "免费预约" },
+                    { name: "总统府购票", url: "https://www.dfyuan.com", desc: "在线购票" },
+                    { name: "美团门票", url: "https://piao.meituan.com", desc: "景点门票" }
+                ]
+            }
+        };
+        
+        const ActivityIcon = ({ type }) => {
+            const icons = {
+                transport: "🚄",
+                food: "🍜",
+                attraction: "📸",
+                hotel: "🏨",
+                shopping: "🛍️"
+            };
+            return <span>{icons[type] || "📍"}</span>;
+        };
+        
+        const DayCard = ({ day, isExpanded, onToggle }) => {
+            return (
+                <div className={`day-card card-gradient rounded-2xl shadow-lg overflow-hidden mb-6 fade-in`} style={{ animationDelay: `${day.day * 0.1}s` }}>
+                    <div 
+                        className={`bg-gradient-to-r ${day.color} p-6 cursor-pointer`}
+                        onClick={onToggle}
+                    >
+                        <div className="flex items-center justify-between">
+                            <div className="flex items-center space-x-4">
+                                <span className="text-4xl">{day.icon}</span>
+                                <div>
+                                    <h3 className="text-2xl font-bold text-white serif">第{day.day}天 - {day.title}</h3>
+                                    <p className="text-white/90">{day.date}</p>
+                                </div>
+                            </div>
+                            <button className="text-white hover:text-white/80 transition">
+                                {isExpanded ? <ChevronUp size={28} /> : <ChevronDown size={28} />}
+                            </button>
+                        </div>
+                    </div>
+                    
+                    {isExpanded && (
+                        <div className="p-6">
+                            <div className="space-y-4">
+                                {day.activities.map((activity, idx) => (
+                                    <div key={idx} className="flex items-start space-x-4 p-4 bg-gray-50 rounded-xl timeline-item relative pl-8">
+                                        <div className="flex-shrink-0 text-2xl">
+                                            <ActivityIcon type={activity.type} />
+                                        </div>
+                                        <div className="flex-1">
+                                            <div className="flex items-center space-x-2 mb-1">
+                                                <Clock size={16} className="text-gray-500" />
+                                                <span className="font-semibold text-gray-700">{activity.time}</span>
+                                                {activity.fee && (
+                                                    <span className="px-2 py-1 bg-green-100 text-green-700 text-xs rounded-full">
+                                                        {activity.fee}
+                                                    </span>
+                                                )}
+                                            </div>
+                                            <h4 className="font-bold text-lg text-gray-800">{activity.title}</h4>
+                                            <p className="text-gray-600 text-sm mt-1">{activity.desc}</p>
+                                            {activity.duration && (
+                                                <p className="text-gray-500 text-xs mt-2">⏱️ 预计 {activity.duration}</p>
+                                            )}
+                                        </div>
+                                    </div>
+                                ))}
+                            </div>
+                            
+                            {/* 简易地图展示 */}
+                            <div className="mt-6 p-4 bg-blue-50 rounded-xl">
+                                <h4 className="font-bold text-gray-800 mb-3 flex items-center">
+                                    <MapPin size={20} className="mr-2" />
+                                    今日景点分布
+                                </h4>
+                                <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-2">
+                                    {day.locations.map((loc, idx) => (
+                                        <div key={idx} className="flex items-center space-x-2 text-sm bg-white p-2 rounded-lg shadow">
+                                            <MapPin size={14} className="text-red-500 flex-shrink-0" />
+                                            <span className="text-gray-700 truncate">{loc.name}</span>
+                                        </div>
+                                    ))}
+                                </div>
+                                <div className="mt-4 text-center">
+                                    <a 
+                                        href={`https://www.amap.com/search?query=${day.locations.map(l => l.name).join('+')}`}
+                                        target="_blank"
+                                        className="inline-flex items-center px-4 py-2 btn-primary text-white rounded-lg text-sm"
+                                    >
+                                        <ExternalLink size={16} className="mr-2" />
+                                        在高德地图查看路线
+                                    </a>
+                                </div>
+                            </div>
+                        </div>
+                    )}
+                </div>
+            );
+        };
+        
+        const BookingSection = () => {
+            const [activeTab, setActiveTab] = useState('train');
+            
+            const tabs = [
+                { id: 'train', label: '🚄 火车票', color: 'from-blue-500 to-indigo-600' },
+                { id: 'hotel', label: '🏨 酒店', color: 'from-green-500 to-teal-600' },
+                { id: 'attraction', label: '🎫 景点门票', color: 'from-purple-500 to-pink-600' }
+            ];
+            
+            return (
+                <div className="card-gradient rounded-2xl shadow-lg p-6 mb-8">
+                    <h3 className="text-2xl font-bold text-gray-800 serif mb-6 flex items-center">
+                        <Ticket size={28} className="mr-3 text-purple-600" />
+                        订票链接
+                    </h3>
+                    
+                    <div className="flex flex-wrap gap-2 mb-6">
+                        {tabs.map(tab => (
+                            <button
+                                key={tab.id}
+                                onClick={() => setActiveTab(tab.id)}
+                                className={`px-6 py-3 rounded-xl font-semibold transition-all ${
+                                    activeTab === tab.id
+                                        ? `bg-gradient-to-r ${tab.color} text-white shadow-lg`
+                                        : 'bg-gray-100 text-gray-600 hover:bg-gray-200'
+                                }`}
+                            >
+                                {tab.label}
+                            </button>
+                        ))}
+                    </div>
+                    
+                    <div className="grid md:grid-cols-3 gap-4">
+                        {itineraryData.bookingLinks[activeTab].map((link, idx) => (
+                            <a
+                                key={idx}
+                                href={link.url}
+                                target="_blank"
+                                className="p-4 bg-white rounded-xl shadow hover:shadow-lg transition-all border border-gray-100 group"
+                            >
+                                <div className="flex items-center justify-between mb-2">
+                                    <h4 className="font-bold text-gray-800 group-hover:text-purple-600 transition">
+                                        {link.name}
+                                    </h4>
+                                    <ExternalLink size={18} className="text-gray-400 group-hover:text-purple-600" />
+                                </div>
+                                <p className="text-sm text-gray-500">{link.desc}</p>
+                            </a>
+                        ))}
+                    </div>
+                    
+                    {activeTab === 'train' && (
+                        <div className="mt-6 p-4 bg-yellow-50 border border-yellow-200 rounded-xl">
+                            <div className="flex items-start space-x-3">
+                                <Info size={20} className="text-yellow-600 flex-shrink-0 mt-0.5" />
+                                <div>
+                                    <h4 className="font-bold text-yellow-800 mb-1">⚠️ 五一购票提醒</h4>
+                                    <ul className="text-sm text-yellow-700 space-y-1">
+                                        <li>• 高铁票提前 15 天开售，建议准点抢票</li>
+                                        <li>• 推荐购买往返票，确保回程</li>
+                                        <li>• 北京南→南京南约 3.5-4 小时，二等座¥440</li>
+                                        <li>• 建议使用 12306 官方 APP，可设置候补</li>
+                                    </ul>
+                                </div>
+                            </div>
+                        </div>
+                    )}
+                    
+                    {activeTab === 'attraction' && (
+                        <div className="mt-6 p-4 bg-blue-50 border border-blue-200 rounded-xl">
+                            <div className="flex items-start space-x-3">
+                                <Info size={20} className="text-blue-600 flex-shrink-0 mt-0.5" />
+                                <div>
+                                    <h4 className="font-bold text-blue-800 mb-1">📅 景点预约提醒</h4>
+                                    <ul className="text-sm text-blue-700 space-y-1">
+                                        <li>• 南京博物院：提前 7 天预约，周一闭馆</li>
+                                        <li>• 中山陵：免费但需预约</li>
+                                        <li>• 大屠杀纪念馆：提前 3-7 天预约，周一闭馆</li>
+                                        <li>• 总统府：建议提前购票避免排队</li>
+                                    </ul>
+                                </div>
+                            </div>
+                        </div>
+                    )}
+                </div>
+            );
+        };
+        
+        const TripSummary = () => {
+            return (
+                <div className="gradient-bg rounded-2xl shadow-xl p-8 mb-8 text-white">
+                    <div className="text-center mb-6">
+                        <h1 className="text-4xl md:text-5xl font-bold serif mb-3">{itineraryData.title}</h1>
+                        <p className="text-xl text-white/90">{itineraryData.subtitle}</p>
+                        <div className="flex items-center justify-center space-x-6 mt-4">
+                            <div className="flex items-center space-x-2">
+                                <Calendar size={20} />
+                                <span>{itineraryData.dates}</span>
+                            </div>
+                            <div className="flex items-center space-x-2">
+                                <Star size={20} />
+                                <span>{itineraryData.travelers}人同行</span>
+                            </div>
+                        </div>
+                    </div>
+                    
+                    <div className="grid grid-cols-2 md:grid-cols-5 gap-4 mt-8">
+                        {[
+                            { icon: "🚄", label: "交通", value: "高铁往返" },
+                            { icon: "🏨", label: "住宿", value: "4 晚" },
+                            { icon: "📸", label: "景点", value: "15+ 个" },
+                            { icon: "🍜", label: "美食", value: "南京特色" },
+                            { icon: "💰", label: "预算", value: "¥3630/人" }
+                        ].map((item, idx) => (
+                            <div key={idx} className="text-center p-4 bg-white/10 rounded-xl backdrop-blur">
+                                <div className="text-3xl mb-2">{item.icon}</div>
+                                <div className="text-sm text-white/80">{item.label}</div>
+                                <div className="font-bold text-lg">{item.value}</div>
+                            </div>
+                        ))}
+                    </div>
+                </div>
+            );
+        };
+        
+        const MapOverview = () => {
+            return (
+                <div className="card-gradient rounded-2xl shadow-lg p-6 mb-8">
+                    <h3 className="text-2xl font-bold text-gray-800 serif mb-4 flex items-center">
+                        <MapPin size={28} className="mr-3 text-red-600" />
+                        行程地图概览
+                    </h3>
+                    
+                    <div className="bg-gradient-to-br from-blue-50 to-purple-50 rounded-xl p-6 mb-6">
+                        <div className="aspect-video bg-white rounded-lg shadow-inner flex items-center justify-center relative overflow-hidden">
+                            {/* 简易地图示意 */}
+                            <div className="absolute inset-0 opacity-10">
+                                <svg viewBox="0 0 400 300" className="w-full h-full">
+                                    <path d="M50,150 Q100,100 150,120 T250,100 T350,150" stroke="#667eea" strokeWidth="3" fill="none" className="route-line" />
+                                    <circle cx="50" cy="150" r="8" fill="#667eea" />
+                                    <circle cx="350" cy="150" r="8" fill="#f5576c" />
+                                </svg>
+                            </div>
+                            
+                            <div className="text-center z-10">
+                                <div className="text-6xl mb-4">🗺️</div>
+                                <p className="text-gray-600 mb-4">北京 ⇄ 南京</p>
+                                <p className="text-sm text-gray-500">高铁约 3.5-4 小时</p>
+                                <div className="flex justify-center space-x-4 mt-4">
+                                    <a 
+                                        href="https://www.amap.com/search?query=北京到南京"
+                                        target="_blank"
+                                        className="px-4 py-2 btn-primary text-white rounded-lg text-sm inline-flex items-center"
+                                    >
+                                        <ExternalLink size={16} className="mr-2" />
+                                        高德地图
+                                    </a>
+                                    <a 
+                                        href="https://map.baidu.com/search/北京到南京"
+                                        target="_blank"
+                                        className="px-4 py-2 bg-red-500 hover:bg-red-600 text-white rounded-lg text-sm inline-flex items-center transition"
+                                    >
+                                        <ExternalLink size={16} className="mr-2" />
+                                        百度地图
+                                    </a>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                    
+                    <div className="grid md:grid-cols-2 gap-4">
+                        <div className="p-4 bg-red-50 rounded-xl">
+                            <h4 className="font-bold text-gray-800 mb-2">📍 北京出发</h4>
+                            <p className="text-sm text-gray-600">北京南站</p>
+                            <p className="text-xs text-gray-500 mt-1">地铁 4/14 号线可达</p>
+                        </div>
+                        <div className="p-4 bg-blue-50 rounded-xl">
+                            <h4 className="font-bold text-gray-800 mb-2">📍 南京核心区域</h4>
+                            <p className="text-sm text-gray-600">新街口、夫子庙、中山陵</p>
+                            <p className="text-xs text-gray-500 mt-1">地铁覆盖主要景点</p>
+                        </div>
+                    </div>
+                    
+                    <div className="mt-6 p-4 bg-green-50 border border-green-200 rounded-xl">
+                        <div className="flex items-start space-x-3">
+                            <Info size={20} className="text-green-600 flex-shrink-0 mt-0.5" />
+                            <div>
+                                <h4 className="font-bold text-green-800 mb-1">💡 地图使用建议</h4>
+                                <p className="text-sm text-green-700">
+                                    点击每个景点名称可在高德/百度地图中查看具体位置和路线规划。
+                                    建议下载"与宁同行"APP 查询南京地铁线路，或使用支付宝乘车码。
+                                </p>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            );
+        };
+        
+        const App = () => {
+            const [expandedDay, setExpandedDay] = useState(1);
+            
+            return (
+                <div className="min-h-screen py-8 px-4">
+                    <div className="max-w-6xl mx-auto">
+                        <TripSummary />
+                        <MapOverview />
+                        <BookingSection />
+                        
+                        <div className="mb-8">
+                            <h3 className="text-2xl font-bold text-white serif mb-6 text-center">📅 详细行程安排</h3>
+                            {itineraryData.days.map(day => (
+                                <DayCard
+                                    key={day.day}
+                                    day={day}
+                                    isExpanded={expandedDay === day.day}
+                                    onToggle={() => setExpandedDay(expandedDay === day.day ? null : day.day)}
+                                />
+                            ))}
+                        </div>
+                        
+                        <div className="card-gradient rounded-2xl shadow-lg p-6">
+                            <h3 className="text-2xl font-bold text-gray-800 serif mb-4">⚠️ 重要提醒</h3>
+                            <div className="grid md:grid-cols-2 gap-4">
+                                <div className="p-4 bg-red-50 rounded-xl">
+                                    <h4 className="font-bold text-red-800 mb-2">🎫 票务预订</h4>
+                                    <ul className="text-sm text-red-700 space-y-1">
+                                        <li>• 高铁票：提前 15 天 12306 抢票</li>
+                                        <li>• 酒店：尽早预订，五一涨价 30-50%</li>
+                                        <li>• 景点：部分需提前预约</li>
+                                    </ul>
+                                </div>
+                                <div className="p-4 bg-blue-50 rounded-xl">
+                                    <h4 className="font-bold text-blue-800 mb-2">🎒 必备物品</h4>
+                                    <ul className="text-sm text-blue-700 space-y-1">
+                                        <li>• 身份证（高铁、酒店、景点）</li>
+                                        <li>• 雨伞（5 月偶有降雨）</li>
+                                        <li>• 舒适鞋（日均 2 万步）</li>
+                                        <li>• 充电宝、学生证（优惠）</li>
+                                    </ul>
+                                </div>
+                            </div>
+                        </div>
+                        
+                        <footer className="text-center text-white/80 mt-8 pb-8">
+                            <p>祝您南京之旅愉快！🎉</p>
+                            <p className="text-sm mt-2">行程可根据实际情况灵活调整</p>
+                        </footer>
+                    </div>
+                </div>
+            );
+        };
+        
+        ReactDOM.createRoot(document.getElementById('root')).render(<App />);
+    </script>
+</body>
+</html>

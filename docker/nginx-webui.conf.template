@@ -1,0 +1,76 @@
+map $http_upgrade $connection_upgrade {
+    default upgrade;
+    '' close;
+}
+
+# An external HTTPS proxy must overwrite X-Forwarded-Proto / X-Forwarded-For.
+map $http_x_forwarded_proto $forwarded_scheme {
+    default $scheme;
+    https https;
+}
+
+map $uri $log_request {
+    default 1;
+    /api/agent/oauth/callback 0;
+}
+
+# Re-resolve the backend after its container is recreated.
+upstream tasi_api {
+    # Nginx requires at least eight memory pages. Some ARM64 kernels use 64 KiB pages.
+    zone tasi_api 512k;
+    resolver ${NGINX_LOCAL_RESOLVERS} valid=5s;
+    server ${API_UPSTREAM} resolve;
+}
+
+server {
+    listen 8501${WEBUI_TLS_LISTEN};
+    ${WEBUI_TLS_CONFIG}
+    server_name _;
+    root /usr/share/nginx/html;
+    index index.html;
+    server_tokens off;
+    access_log /var/log/nginx/access.log combined if=$log_request;
+    client_max_body_size 100m;
+    add_header X-Content-Type-Options nosniff always;
+    add_header Referrer-Policy same-origin always;
+    add_header X-Frame-Options SAMEORIGIN always;
+
+    location ~ ^/api/sandbox/(?:vm/)?images/upload$ {
+        client_max_body_size 8g;
+        rewrite ^/api(/.*)$ $1 break;
+        proxy_pass http://tasi_api;
+        proxy_http_version 1.1;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Forwarded-Proto $forwarded_scheme;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_request_buffering off;
+        proxy_buffering off;
+        proxy_send_timeout 3600s;
+        proxy_read_timeout 3600s;
+    }
+
+    location /api/ {
+        proxy_pass http://tasi_api/;
+        proxy_http_version 1.1;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Forwarded-Proto $forwarded_scheme;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;
+        proxy_buffering off;
+        proxy_read_timeout 3600s;
+    }
+
+    # Only the standalone conversation can be framed. Keep the workspace SAMEORIGIN.
+    location = /embed.html {
+        add_header X-Content-Type-Options nosniff always;
+        add_header Referrer-Policy no-referrer always;
+        add_header Cache-Control "no-store" always;
+        add_header Content-Security-Policy "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'" always;
+        try_files $uri =404;
+    }
+
+    location / {
+        try_files $uri $uri/ /index.html;
+    }
+}

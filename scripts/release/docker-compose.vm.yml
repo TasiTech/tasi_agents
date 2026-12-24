@@ -1,0 +1,28 @@
+version: "3.3"
+
+services:
+  api:
+    environment:
+      TASI_REQUIRE_VM: "true"
+      TASI_ALLOW_LOCAL_EXECUTION: "false"
+      TASI_VM_USERS: "${TASI_VM_USERS:-}"
+      TASI_VM_HOST: "${TASI_VM_HOST:-}"
+      TASI_VM_PORT: "${TASI_VM_PORT:-9743}"
+      TASI_VM_CA: /run/tasi-vm/node-ca.pem
+      TASI_VM_CERT: /run/tasi-vm/client.pem
+      TASI_VM_KEY: /run/tasi-vm/client-key.pem
+    labels:
+      com.tasi-agents.vm.tls-sha256: "${TASI_VM_TLS_SHA256:?Run the package startup script}"
+    volumes:
+      - type: bind
+        source: "${TASI_VM_CA:?Specify the node CA file}"
+        target: /run/tasi-vm/node-ca.pem
+        read_only: true
+      - type: bind
+        source: "${TASI_VM_CERT:?Specify the API client certificate}"
+        target: /run/tasi-vm/client.pem
+        read_only: true
+      - type: bind
+        source: "${TASI_VM_KEY:?Specify the API client key file}"
+        target: /run/tasi-vm/client-key.pem
+        read_only: true

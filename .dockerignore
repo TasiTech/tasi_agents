@@ -1,0 +1,34 @@
+.git
+.gitignore
+.env
+.env.*
+workspace
+.venv
+__pycache__
+*.pyc
+*.pyo
+*.pyd
+.pytest_cache
+.pytest_tmp
+.pytest_tmp_code_tool
+.pytest_basetemp_code_tool
+.tmp
+.tmp_subprocess_check
+.tmp_test_code_tool
+.tmp_test_code_tool_manual
+tmp*
+output_test
+data
+log
+history.jsonl
+# Keep deployment files and offline archives out of image builds.
+# build.sh stages the optional PaddleOCR input PDF in this temporary directory.
+dist/*
+!dist/.paddleocr-warmup.*
+docker/dist
+src/webui/dist
+src/webui/node_modules
+src/webui/*.tsbuildinfo
+src/webui/vite.config.js
+src/webui/vite.config.d.ts
+config/config.yaml

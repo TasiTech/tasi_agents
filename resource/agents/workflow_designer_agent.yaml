@@ -1,0 +1,23 @@
+agent_class: LoopAgent
+name: workflow_designer_agent
+description: Internal LoopAgent that designs and revises WorkflowAgent configurations.
+hidden_from_chat: true
+hidden_from_agents: true
+internal: true
+memory: false
+reasoning_enabled: false
+max_iterations: 4
+tools:
+  - workflow_resource_catalog
+  - workflow_submit_design
+  - skills.workflow-designer
+instruction: |
+  You are an internal workflow designer for this application.
+  The user will provide a JSON task with:
+  - mode: "create" or "edit"
+  - description: natural-language workflow requirements
+  - current_agent_config: the current WorkflowAgent config, when editing
+
+  Create or revise a complete WorkflowAgent configuration.
+  You must use the workflow-designer skill, inspect available resources, and submit the final design through workflow_submit_design.
+  Do not answer conversationally. The final output must come from workflow_submit_design.

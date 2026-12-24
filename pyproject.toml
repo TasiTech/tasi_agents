@@ -1,0 +1,77 @@
+[project]
+name = "tasi-agents"
+version = "0.1.0"
+description = "Tasi Agents application workspace"
+readme = "README.md"
+requires-python = ">=3.12,<3.14"
+dependencies = [
+    "requests==2.32.5",
+    "pydantic==2.12.5",
+    "PyYAML==6.0.2",
+    "jieba==0.42.1",
+]
+
+[dependency-groups]
+api = [
+    "docker>=7.1,<8",
+    "anthropic==0.84.0",
+    "arxiv==2.4.1",
+    "baidusearch==1.0.3",
+    "beautifulsoup4==4.14.3",
+    "boto3==1.42.8",
+    "botocore==1.42.62",
+    "chromadb==1.5.2",
+    "cryptography>=46.0.6,<50",
+    "dashscope==1.25.13",
+    "defusedxml==0.7.1",
+    "elasticsearch==9.3.0",
+    "fastapi==0.135.1",
+    "faiss-cpu==1.13.0",
+    "imageio==2.37.2",
+    "lxml==6.0.2",
+    "markdown2==2.5.5",
+    "mcp==1.26.0",
+    "numpy==2.4.2",
+    "openpyxl==3.1.5",
+    "pandas==2.3.3",
+    "paddleocr[doc-parser]>=3.4.0,<3.5.0",
+    "paddlepaddle==3.2.2; sys_platform == 'linux' and (platform_machine == 'aarch64' or platform_machine == 'arm64')",
+    "paddlepaddle==3.3.0; sys_platform != 'linux' or (platform_machine != 'aarch64' and platform_machine != 'arm64')",
+    "paddlex[ocr]>=3.0.0,<3.5.0",
+    "pdf2image==1.17.0",
+    "Pillow==12.1.1",
+    "playwright==1.58.0",
+    "PyPDF2==3.0.1",
+    "pypdf==6.7.5",
+    "reportlab==4.4.4",
+    "python-pptx==1.0.2",
+    "python-docx==1.2.0",
+    "redis==5.0.3",
+    "regex>=2026.7.19,<2027",
+    "six==1.17.0",
+    "starlette==0.52.1",
+    "tabulate==0.10.0",
+    "uvicorn==0.34.0",
+    "websocket-client==1.8.0",
+    "websockets==16.0",
+]
+cli = [
+    "rich==14.3.3",
+    "typer==0.24.1",
+    "websocket-client==1.8.0",
+    "websockets==16.0",
+]
+full = [
+    { include-group = "api" },
+    { include-group = "cli" },
+]
+dev = [
+    "pytest>=8.0,<9.0",
+]
+
+[tool.uv]
+package = false
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["test"]

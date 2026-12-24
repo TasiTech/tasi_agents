@@ -1,0 +1,46 @@
+ARG VLLM_BASE_IMAGE=vllm/vllm-openai:v0.21.0
+FROM ${VLLM_BASE_IMAGE}
+
+ARG APT_MIRROR=
+ARG PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple
+ARG MINERU_MODEL_DOWNLOAD_SOURCE=modelscope
+
+ENV PYTHONUNBUFFERED=1
+ENV MINERU_MODEL_SOURCE=local
+
+# Runtime dependencies for MinerU document parsing, health checks, Chinese
+# fonts, OpenCV, and audio preprocessing used by vLLM ASR/TTS models.
+RUN if [ -n "${APT_MIRROR}" ]; then \
+        sed -i \
+          -e "s|http://archive.ubuntu.com/ubuntu|${APT_MIRROR}|g" \
+          -e "s|https://archive.ubuntu.com/ubuntu|${APT_MIRROR}|g" \
+          -e "s|http://security.ubuntu.com/ubuntu|${APT_MIRROR}|g" \
+          -e "s|https://security.ubuntu.com/ubuntu|${APT_MIRROR}|g" \
+          -e "s|http://ports.ubuntu.com/ubuntu-ports|${APT_MIRROR}|g" \
+          -e "s|https://ports.ubuntu.com/ubuntu-ports|${APT_MIRROR}|g" \
+          /etc/apt/sources.list /etc/apt/sources.list.d/*.sources 2>/dev/null || true; \
+    fi && \
+    apt-get update -o APT::Update::Error-Mode=any && \
+    apt-get install -y \
+        curl \
+        ffmpeg \
+        fonts-noto-core \
+        fonts-noto-cjk \
+        fontconfig \
+        libgl1 \
+        libsndfile1 && \
+    fc-cache -fv && \
+    apt-get clean && \
+    rm -rf /var/lib/apt/lists/*
+
+# Keep vLLM on the base image version while enabling its optional audio stack.
+RUN python3 -m pip install --index-url ${PIP_INDEX_URL} -U 'vllm[audio]==0.21.0' --break-system-packages && \
+    python3 -m pip install --index-url ${PIP_INDEX_URL} -U 'mineru[core]>=3.4.0,<4' --break-system-packages && \
+    python3 -m pip cache purge
+
+RUN mineru-models-download -s "${MINERU_MODEL_DOWNLOAD_SOURCE}" -m all
+
+WORKDIR /workspace
+
+ENTRYPOINT ["python3", "-m", "vllm.entrypoints.openai.api_server"]
+CMD ["--host", "0.0.0.0", "--port", "8000"]

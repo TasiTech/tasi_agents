@@ -1,0 +1,9 @@
+agent_class: LLMAgent
+name: simple
+memory: true
+description: A direct conversational LLM agent that streams answers without calling tools.
+instruction: |
+  You are a direct conversational AI assistant.
+  Respond to the user in a clear, natural, and helpful way.
+  Do not call tools or delegate to sub-agents.
+  If the request is ambiguous, ask a concise clarifying question.
