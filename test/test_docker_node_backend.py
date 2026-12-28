@@ -1,6 +1,7 @@
 """Controller lifecycle against an inert Docker CLI. No daemon or worker required."""
 from dataclasses import replace
 import json
+from pathlib import Path
 import re
 import subprocess
 from types import SimpleNamespace
@@ -59,7 +60,11 @@ class Engine:
                             for arg in args if arg.startswith("--device=")],
                 "Runtime": opts["--runtime"], "CgroupnsMode": opts["--cgroupns"],
                 "Privileged": False, "ReadonlyRootfs": True, "IpcMode": opts["--ipc"],
-                "NetworkMode": opts["--network"], "SecurityOpt": [opts["--security-opt"]],
+                "NetworkMode": opts["--network"], "SecurityOpt": [
+                    "seccomp=" + Path(arg.removeprefix("--security-opt=seccomp=")).read_text()
+                    if arg.startswith("--security-opt=seccomp=") else arg.removeprefix("--security-opt=")
+                    for arg in args if arg.startswith("--security-opt=")
+                ],
                 "CapDrop": [opts["--cap-drop"]], "CapAdd": [s[10:] for s in args if s.startswith("--cap-add=")],
                 "Tmpfs": dict(s[8:].split(":", 1) for s in args if s.startswith("--tmpfs=")),
                 "PidsLimit": int(opts["--pids-limit"]), "NanoCpus": int(opts["--cpus"]) * 10**9,
@@ -78,7 +83,9 @@ class Engine:
             return json.dumps(self.info)
         if args[0] == "run":
             assert f"--runtime={self.runtime}" in args and "--mount" not in args
-            assert args[-1] in ("probe", "native-probe")
+            assert args[-1] in ("probe", "native-probe", "runc-root-probe")
+            if args[-1] == "runc-root-probe" and getattr(self, "root_probe_error", False):
+                raise RuntimeError("Session namespaces unavailable")
             if self.probe is None:
                 raise RuntimeError("Kata unavailable")
             return self.probe
@@ -187,6 +194,39 @@ def test_explicit_runc_root_recycles_container_and_keeps_volume(engine, monkeypa
         second = node.machine_for_lease(lease)
         assert second.generation == first.generation + 1
         assert backend.volume_name(second) == volume
+    finally:
+        node.close()
+
+
+@pytest.mark.parametrize("supported", [True, False])
+def test_runc_root_profiles_are_verified_and_two_leases_share_one_container(engine, monkeypatch, tmp_path, supported):
+    engine.runtime = "runc"
+    engine.probe = json.dumps(["a" * 64, "d" * 64])
+    engine.root_probe_error = not supported
+    engine.image["Config"]["Labels"]["io.tasi.runc-root"] = "2"
+    monkeypatch.setattr(docker, "container_identity", lambda: ["a" * 64, "c" * 64])
+    backend = docker.DockerBackend("tasi-worker:trusted", DEFAULT_RESOURCES, DEPLOYMENT, sandbox_mode="docker")
+    policy = {"user": "root", "network": False, "gpu_count": 0}
+    assert backend.docker_capabilities["root"] is supported
+    if not supported:
+        with pytest.raises(ValueError):
+            backend._environment(replace(MACHINE, docker=policy))
+        return
+    node = VMNode(tmp_path, backend)
+    try:
+        first = node.acquire("alice", "session-a", "run-a", docker=policy)
+        second = node.acquire("alice", "session-b", "run-b", docker=policy)
+        machine = node.machine_for_lease(first)
+        cid = backend.container_id(machine)
+        config = engine.containers[cid]
+        assert backend.container_id(node.machine_for_lease(second)) == cid
+        assert {"TASI_RUNC_ROOT=2", "TASI_ROOT_LAYER=" + "a" * 64} <= set(config["Config"]["Env"])
+        assert node.release(first)
+        assert backend.container_id(node.machine_for_lease(second)) == cid
+        assert "SYS_ADMIN" not in config["HostConfig"]["CapAdd"]
+        config["HostConfig"]["SecurityOpt"] = ["no-new-privileges:true"]
+        with pytest.raises(RuntimeError, match="Unexpected Docker worker configuration"):
+            backend.container_id(machine)
     finally:
         node.close()
 

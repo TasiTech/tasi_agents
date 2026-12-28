@@ -129,6 +129,7 @@ class PlatformFiles:
             raise ValueError("Invalid user workspace")
         owner.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.context = SandboxContext(user_id, session_id, run_id=run_id)
+        self.attachment_sources = {}
         self.files = WorkspaceFiles(sandbox_service.execution_queue())
         self.limit = min(_TOTAL, sandbox_service.settings().max_file_mb * 1024**2)
 
@@ -148,7 +149,7 @@ class PlatformFiles:
     def inputs(self):
         from .attachments import stage
 
-        stage(self.context, self.source, self.limit)
+        self.attachment_sources = stage(self.context, self.source, self.limit)
         self.files.prepare(self.context, self.source, self.limit, include_attachments=False)
         yield from _send(self.source, "input", self.limit, {})
 

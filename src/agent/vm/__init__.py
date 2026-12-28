@@ -10,9 +10,10 @@ CONTROLLER_SOCKET = Path("/run/tasi-execution/kata-v1.sock")
 
 
 def controller_socket():
+    directory = Path(os.getenv("TASI_DEV_EXECUTION_SOCKET_DIR") or CONTROLLER_SOCKET.parent)
     if os.getenv("TASI_DOCKER_RUNTIME") == "docker":
-        return CONTROLLER_SOCKET.with_name("docker-v1.sock")
-    return CONTROLLER_SOCKET
+        return directory / "docker-v1.sock"
+    return directory / CONTROLLER_SOCKET.name
 
 
 def docker_execution() -> bool:
@@ -85,7 +86,8 @@ def configured() -> bool:
 
 def allowed_users() -> set[str]:
     if docker_execution():
-        values = os.getenv("TASI_DOCKER_USERS", "").strip()
+        default = "*" if os.getenv("TASI_DEV_EXECUTION_SOCKET_DIR") else ""
+        values = os.getenv("TASI_DOCKER_USERS", default).strip()
         if values == "*":
             return {"*"}
         users = {v.strip() for v in values.split(",") if v.strip()}

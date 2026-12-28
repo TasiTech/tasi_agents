@@ -4,26 +4,24 @@ from contextlib import contextmanager
 import os
 from pathlib import Path
 import re
+import shutil
 import tempfile
 
 
 @contextmanager
-def stage_skills(work: Path, skills, *, link=False):
-    """Build a private, per-turn source beside the work tree, never inside user files."""
+def stage_skills(work: Path, skills, *, in_workspace=False, owner=0):
+    """Stage selected skills for a read-only mount or publish a protected workspace directory."""
     target = work / ".skills"
-    if not skills and not os.path.lexists(target):
+    if not skills and (in_workspace or not os.path.lexists(target)):
         yield None
         return
-    if link and not skills:
-        yield None
-        return
-    if link and os.path.lexists(target):
+    if in_workspace and os.path.lexists(target):
         raise ValueError("Reserved skill path already exists")
     if target.is_symlink() or (target.exists() and not target.is_dir()):
         raise ValueError("Invalid skill mount point")
     # The session is reserved and no worker is running yet. Do not overwrite
     # or later delete any directory the user already had at the mount point.
-    created = not link and not target.exists()
+    created = not in_workspace and not target.exists()
     if created:
         target.mkdir(mode=0o755)
         target.chmod(0o755)
@@ -56,17 +54,31 @@ def stage_skills(work: Path, skills, *, link=False):
                     with file.open("xb") as stream:
                         stream.write(payload)
                     file.chmod(0o555 if parts[0] == "scripts" and file.suffix in {".py", ".sh"} else 0o444)
-            for directory, _, _ in os.walk(source, topdown=False):
+            for directory, _, files in os.walk(source, topdown=False):
+                if owner:
+                    # A legacy runc root worker shares UID 0 with the
+                    # supervisor. The supervisor's workspace owner owns its
+                    # read-only skill snapshot instead.
+                    for filename in files:
+                        os.chown(Path(directory) / filename, owner, -1)
+                    os.chown(directory, owner, -1)
                 os.chmod(directory, 0o755)
-            if not link:
+            if not in_workspace:
                 yield source
             else:
-                target.symlink_to(source, target_is_directory=True)
+                identity = source.stat()
+                source.rename(target)
                 try:
-                    yield source
+                    yield target
                 finally:
-                    if target.is_symlink() and target.readlink() == source:
-                        target.unlink()
+                    try:
+                        current = target.lstat()
+                    except FileNotFoundError:
+                        pass
+                    else:
+                        # Workers have stopped. Preserve any user replacement.
+                        if os.path.samestat(current, identity):
+                            shutil.rmtree(target)
     finally:
         if created:
             target.rmdir()

@@ -6,6 +6,7 @@ ENV TMPDIR=/var/lib/tasi-execution
 COPY src/agent/sandbox/image_archive.py sandbox/
 COPY src/agent/vm/docker_images.py vm/
 COPY src/agent/vm/guest_limits.py vm/
+COPY src/agent/vm/moby-24.0.9-seccomp.json src/agent/vm/moby-24.0.9-seccomp.LICENSE vm/
 COPY src/agent/vm/__init__.py src/agent/vm/node.py src/agent/vm/server.py src/agent/vm/wire.py src/agent/vm/resources.py src/agent/vm/hypervisor.py src/agent/vm/docker_backend.py src/agent/vm/docker_server.py vm/
 RUN python -B -c "import vm.docker_server"
 ENTRYPOINT ["python", "-B", "-m", "vm.docker_server"]

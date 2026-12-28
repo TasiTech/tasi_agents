@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Annotated, Any, Dict, Optional
 
 from fastapi import HTTPException, Request, Response, status
+from starlette.concurrency import run_in_threadpool
 from src.api.security import (
     CSRF_COOKIE, RENEWAL_COOKIE, SESSION_COOKIE, bind_user_id, check_login_rate, create_browser_session,
     create_session, current_user, refresh_browser_session, request_token, require_admin, revoke_session,
@@ -332,56 +333,42 @@ async def register_user_api(req: Annotated[RegisterUserRequest, "RegisterUserReq
             )
 
         phone = _normalize_phone(req.phone)
-        if users:
-            if not phone:
-                raise ValueError("phone is required")
-            phone_record = allowed_phones.get(phone)
-            if not phone_record:
-                raise_http_exception(
-                    UserOperResultCode.USER_RESULT_CODE_REGISTER_FAILED,
-                    "Phone is not allowed to register",
-                    status_code=status.HTTP_403_FORBIDDEN,
-                )
-            if phone_record.get("registered_user_id"):
+        if not phone:
+            raise ValueError("phone is required")
+        phone_record = allowed_phones.get(phone)
+        if not phone_record:
+            raise_http_exception(
+                UserOperResultCode.USER_RESULT_CODE_REGISTER_FAILED,
+                "Phone is not allowed to register",
+                status_code=status.HTTP_403_FORBIDDEN,
+            )
+        if phone_record.get("registered_user_id"):
+            raise_http_exception(
+                UserOperResultCode.USER_RESULT_CODE_REGISTER_FAILED,
+                "Phone is already registered",
+                status_code=status.HTTP_409_CONFLICT,
+            )
+
+        for existing_user in users.values():
+            if _normalize_phone(existing_user.get("phone")) == phone:
                 raise_http_exception(
                     UserOperResultCode.USER_RESULT_CODE_REGISTER_FAILED,
                     "Phone is already registered",
                     status_code=status.HTTP_409_CONFLICT,
                 )
 
-        role = USER_ROLE_USER
-
-        if phone:
-            for existing_user in users.values():
-                if _normalize_phone(existing_user.get("phone")) == phone:
-                    raise_http_exception(
-                        UserOperResultCode.USER_RESULT_CODE_REGISTER_FAILED,
-                        "Phone is already registered",
-                        status_code=status.HTTP_409_CONFLICT,
-                    )
-            allowed_phones.setdefault(
-                phone,
-                {
-                    "phone": phone,
-                    "created_by": user_id,
-                    "created_at": _utc_now(),
-                    "registered_user_id": None,
-                },
-            )
-
         user = {
             "user_id": user_id,
             "username": username,
-            "role": role,
+            "role": USER_ROLE_USER,
             "phone": phone,
             "password_hash": _hash_password(password),
             "created_at": _utc_now(),
             "updated_at": _utc_now(),
         }
         users[user_id] = user
-        if phone:
-            allowed_phones[phone]["registered_user_id"] = user_id
-            allowed_phones[phone]["registered_at"] = _utc_now()
+        phone_record["registered_user_id"] = user_id
+        phone_record["registered_at"] = _utc_now()
         _write_user_store(store)
         sync_user_resources(user_id)
         result = _response_for_user(user, "Registered successfully")
@@ -398,12 +385,12 @@ async def register_user_api(req: Annotated[RegisterUserRequest, "RegisterUserReq
 
 
 async def login_user_api(req: Annotated[LoginUserRequest, "LoginUserRequest description"], response: Response = None, request: Request = None):
-    try:
+    def authenticate() -> UserAuthResponse:
         username = (req.username or "").strip()
         password = req.password or ""
-        user = _find_user_for_login(_read_user_store().get("users", {}), username)
         if request is not None:
             check_login_rate(request, username)
+        user = _find_user_for_login(_read_user_store().get("users", {}), username)
         if not user or not _verify_password(password, str(user.get("password_hash") or "")):
             raise_http_exception(
                 UserOperResultCode.USER_RESULT_CODE_LOGIN_FAILED,
@@ -411,13 +398,16 @@ async def login_user_api(req: Annotated[LoginUserRequest, "LoginUserRequest desc
                 status_code=status.HTTP_401_UNAUTHORIZED,
             )
 
-        sync_user_resources(str(user.get("user_id") or username))
         result = _response_for_user(user, "Logged in successfully")
         result.access_token = _start_user_session(user, request, response)
         return result
-    except Exception as e:
-        if e.__class__.__name__ == "HTTPException":
-            raise
+
+    try:
+        # Workspace resource managers provision their own files on first use.
+        return await run_in_threadpool(authenticate)
+    except HTTPException:
+        raise
+    except Exception:
         raise_http_exception(
             UserOperResultCode.USER_RESULT_CODE_LOGIN_FAILED,
             "Failed to login user",

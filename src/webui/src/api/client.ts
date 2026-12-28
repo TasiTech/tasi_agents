@@ -4,7 +4,7 @@ import type { ChatAvailability } from "../utils/chatAvailability";
 import type { LiveQueueTask, ScheduledTask, ScheduledTaskCreateRequest, ScheduledTaskPatchRequest } from "../types";
 import type { AuthUser } from "../types";
 import type { SandboxImage, SandboxInstance, SandboxSettings, SandboxStatus, VmExecution, VmImageArchive, VmImageLibrary, VmInventory, VmSettingsUpdate } from "./sandboxTypes";
-import type { AgentRuntimeSettings, ChatRun, ToolApproval } from "./runtimeTypes";
+import type { AgentRuntimeSettings, ChatRun, RunConcurrency, ToolApproval } from "./runtimeTypes";
 import type { UsageQuota, UsageRankingRange, UsageRankings, UsageSummary } from "./usageTypes";
 import type { BranchPoint, McpConnection, MonitoredTask, ShareKind, TaskAudit, Team, TeamDetail, ToolExecutionStats } from "./collabTypes";
 import type { Revision, RevisionHistory } from "./catalogTypes";
@@ -18,6 +18,7 @@ export interface StreamChatRequest {
   audio?: string;
   image?: string | Record<string, unknown>;
   images?: Array<string | Record<string, unknown>>;
+  attachmentIds?: string[];
   kbId?: string;
   useKnowledgeBase?: boolean;
   agentArgs?: Record<string, unknown>;
@@ -93,6 +94,28 @@ export interface UserRecord extends AuthUser {
   updated_at?: string;
 }
 
+export interface ReplyPreferences {
+  language: "Chinese" | "English" | "Cantonese" | null;
+  detail: "brief" | "balanced" | "detailed" | null;
+  format: "paragraphs" | "bullets" | "table" | null;
+}
+
+export interface PersonalizationEdit {
+  revision: string;
+  enabled: boolean;
+  suggest_from_chat: boolean;
+  learn_from_chat: boolean;
+  preferences: ReplyPreferences & { name: string; work_context: string };
+}
+
+export interface UserPersonalization extends PersonalizationEdit {
+  suggestions: ReplyPreferences;
+  learned: ReplyPreferences;
+  frequent_topics: WorkTopic[];
+}
+
+export type WorkTopic = "software" | "operations" | "knowledge" | "documents" | "data";
+
 export interface AllowedPhoneRecord {
   phone: string;
   created_by?: string;
@@ -152,13 +175,20 @@ export class GatewayError extends ConnectionError {
 
 export class RunStoppedError extends Error {}
 
+export type OfficePreviewConfig =
+  | { provider: "browser" }
+  | { provider: "onlyoffice"; script_url: string; config: Record<string, unknown> };
+
 function readCsrfCookie(): string | undefined {
   return document.cookie.split(/;\s*/).find((part) => part.startsWith("tasi_csrf="))?.slice("tasi_csrf=".length);
 }
 
+type SkillsResponse = { skills: string[]; skill_details: Record<string, Record<string, unknown>> } & BaseResponse;
+
 export class ApiClient {
   readonly baseUrl: string;
   private pendingRenewal?: { csrf: string; result: Promise<boolean> };
+  private pendingSkills = new Map<string, Promise<SkillsResponse>>();
 
   constructor(baseUrl: string, private readonly tr: TranslateFn = en => en) {
     const resolved = new URL(baseUrl, window.location.origin);
@@ -281,34 +311,81 @@ export class ApiClient {
     return this.requestJson(`/file/sandbox_artifacts?session_id=${encodeURIComponent(sessionId)}`, { signal });
   }
 
-  async readFilePreview(userId: string, path: string, office: boolean, signal: AbortSignal): Promise<
-    { kind: "pdf"; blob: Blob } | { kind: "html" | "text"; content: string; truncated: boolean }
-  > {
-    const url = office ? this.fileRenderUrl(userId, { path, layout: true }) : this.fileDownloadUrl(userId, { path });
-    const response = await this.authenticatedFetch(url, { signal });
-    const mediaType = response.headers.get("content-type")?.split(";")[0].trim();
-    if (office && mediaType === "application/pdf") {
-      const blob = await response.blob();
-      if (!blob.size || blob.size > 24 * 1024 * 1024) throw new Error("Invalid PDF preview size");
-      return { kind: "pdf", blob };
+  async readOfficeFile(userId: string, options: { path?: string; docId?: string }, signal: AbortSignal): Promise<ArrayBuffer> {
+    const buffer = await this.readBinaryPreview(userId, options, signal, 16 * 1024 * 1024);
+    const bytes = new Uint8Array(buffer);
+    if (bytes[0] !== 0x50 || bytes[1] !== 0x4b || bytes[2] !== 3 || bytes[3] !== 4) {
+      throw new Error("Invalid Office document");
     }
-    const kind = office ? "html" : "text";
+    return buffer;
+  }
+
+  officePreviewConfig(userId: string, file: { path?: string; docId?: string }, language: string,
+    signal: AbortSignal): Promise<OfficePreviewConfig> {
+    return this.requestJson("/file/onlyoffice/config", {
+      method: "POST", signal, body: JSON.stringify({ user_id: userId, path: file.path, doc_id: file.docId, language }),
+    });
+  }
+
+  async readOfficeLayout(userId: string, file: { path?: string; docId?: string }, signal: AbortSignal): Promise<Blob> {
+    const response = await this.authenticatedFetch(this.fileRenderUrl(userId, { ...file, layout: true }), { signal });
+    if (response.headers.get("content-type")?.split(";", 1)[0].trim().toLowerCase() !== "application/pdf") {
+      await response.body?.cancel().catch(() => {});
+      throw new Error("Office layout preview unavailable");
+    }
+    const bytes = await this.readPreviewBytes(response, 24 * 1024 * 1024);
+    return new Blob([bytes], { type: "application/pdf" });
+  }
+
+  async readBinaryPreview(userId: string, options: { path?: string; docId?: string }, signal: AbortSignal, limit: number): Promise<ArrayBuffer> {
+    const response = await this.authenticatedFetch(this.fileDownloadUrl(userId, options), { signal });
+    return this.readPreviewBytes(response, limit);
+  }
+
+  private async readPreviewBytes(response: Response, limit: number): Promise<ArrayBuffer> {
+    if (Number(response.headers.get("content-length")) > limit) {
+      await response.body?.cancel().catch(() => {});
+      throw new Error("File preview is too large");
+    }
     const reader = response.body?.getReader();
     if (!reader) throw new Error("Empty file response");
-    const limit = office ? 8 * 1024 * 1024 : 512 * 1024;
+    const chunks: Uint8Array[] = [];
+    let size = 0;
+    try {
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        size += value.byteLength;
+        if (size > limit) throw new Error("File preview is too large");
+        chunks.push(value);
+      }
+    } finally {
+      await reader.cancel().catch(() => {});
+      reader.releaseLock();
+    }
+    const bytes = new Uint8Array(size);
+    let offset = 0;
+    for (const chunk of chunks) {
+      bytes.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return bytes.buffer;
+  }
+
+  async readFilePreview(userId: string, options: { path?: string; docId?: string }, signal: AbortSignal): Promise<{ content: string; truncated: boolean }> {
+    const response = await this.authenticatedFetch(this.fileDownloadUrl(userId, options), { signal });
+    const reader = response.body?.getReader();
+    if (!reader) throw new Error("Empty file response");
+    const limit = 512 * 1024;
     const decoder = new TextDecoder();
     let remaining = limit;
     let content = "";
     try {
-      if (office && mediaType !== "text/html") {
-        throw new Error("Invalid Office preview");
-      }
       for (;;) {
         const { value, done } = await reader.read();
-        if (done) return { kind, content: content + decoder.decode(), truncated: false };
+        if (done) return { content: content + decoder.decode(), truncated: false };
         if (value.length > remaining) {
-          if (office) throw new Error("Office preview is too large");
-          return { kind, content: content + decoder.decode(value.subarray(0, remaining), { stream: true }), truncated: true };
+          return { content: content + decoder.decode(value.subarray(0, remaining), { stream: true }), truncated: true };
         }
         content += decoder.decode(value, { stream: true });
         remaining -= value.length;
@@ -359,6 +436,26 @@ export class ApiClient {
 
   getUserProfile(userId: string): Promise<{ user: UserRecord } & BaseResponse> {
     return this.requestJson(`/user/profile?user_id=${encodeURIComponent(userId)}`);
+  }
+
+  getPersonalization(): Promise<UserPersonalization> {
+    return this.requestJson("/user/personalization");
+  }
+
+  savePersonalization(profile: PersonalizationEdit): Promise<UserPersonalization> {
+    return this.requestJson("/user/personalization", { method: "PUT", body: JSON.stringify(profile) });
+  }
+
+  clearPersonalization(revision: string): Promise<UserPersonalization> {
+    return this.requestJson(`/user/personalization?revision=${encodeURIComponent(revision)}`, { method: "DELETE" });
+  }
+
+  dismissPersonalizationSuggestions(revision: string): Promise<UserPersonalization> {
+    return this.requestJson(`/user/personalization/suggestions?revision=${encodeURIComponent(revision)}`, { method: "DELETE" });
+  }
+
+  clearPersonalizationLearning(revision: string): Promise<UserPersonalization> {
+    return this.requestJson(`/user/personalization/learned?revision=${encodeURIComponent(revision)}`, { method: "DELETE" });
   }
 
   updateUserProfile(
@@ -424,7 +521,7 @@ export class ApiClient {
         client_request_id: requestId,
         user_id: payload.user_id,
         session_id: payload.session_id,
-        agent_name: payload.agent_name,
+        agent_name: payload.agent_name?.trim() || "auto",
         ...(payload.queueLiveTask ? { queue_live_task: true } : {}),
         response_type: payload.response_type ?? "text",
         reasoning_enabled: payload.reasoningEnabled ?? null,
@@ -441,6 +538,7 @@ export class ApiClient {
           images: payload.images || null,
         },
         history: payload.history ?? [],
+        ...(payload.attachmentIds?.length ? { attachment_ids: payload.attachmentIds } : {}),
       }),
       signal,
     });
@@ -461,6 +559,15 @@ export class ApiClient {
 
   getRun(runId: string): Promise<ChatRun> {
     return this.requestJson(`/chat/runs/${encodeURIComponent(runId)}`);
+  }
+
+  async addRunMessage(userId: string, sessionId: string, text: string, agentName: string, requestId: string): Promise<void> {
+    const { runs } = await this.getRuns(userId, sessionId);
+    const run = runs.find((item) => item.status === "running" || item.status === "waiting_approval");
+    if (!run) throw new Error("HTTP 409: No active run");
+    await this.requestJson(`/chat/runs/${encodeURIComponent(run.id)}/messages`, {
+      method: "POST", body: JSON.stringify({ text, agent_name: agentName, client_request_id: requestId }),
+    });
   }
 
   async cancelActiveRun(userId: string, sessionId: string): Promise<void> {
@@ -632,6 +739,10 @@ export class ApiClient {
     return this.requestJson("/chat/runtime_settings", { method: "PUT", body: JSON.stringify({ settings }) });
   }
 
+  saveRunConcurrency(limits: RunConcurrency): Promise<{ settings: AgentRuntimeSettings }> {
+    return this.requestJson("/chat/runtime_settings/concurrency", { method: "PATCH", body: JSON.stringify({ limits }) });
+  }
+
   getAgents(userId: string): Promise<{ agents: Record<string, Record<string, unknown>>; chat_availability?: ChatAvailability } & BaseResponse> {
     return this.requestJson(`/agent/get_agents?user_id=${encodeURIComponent(userId)}`);
   }
@@ -722,6 +833,18 @@ export class ApiClient {
     });
   }
 
+  updateMcpService(userId: string, name: string, config: Record<string, unknown>, clearFields: string[]): Promise<BaseResponse> {
+    return this.requestJson("/agent/update_mcp_configs", {
+      method: "PUT",
+      body: JSON.stringify({
+        user_id: userId,
+        service_name: name,
+        mcp_configs: { mcp_servers: { [name]: config } },
+        clear_fields: clearFields,
+      }),
+    });
+  }
+
   discoverMcps(userId: string): Promise<BaseResponse> {
     return this.requestJson("/agent/update_mcp_configs", {
       method: "PUT",
@@ -733,8 +856,15 @@ export class ApiClient {
     return this.requestJson(`/agent/get_tools?user_id=${encodeURIComponent(userId)}`);
   }
 
-  getSkills(userId: string): Promise<{ skills: string[]; skill_details: Record<string, Record<string, unknown>> } & BaseResponse> {
-    return this.requestJson(`/agent/get_skills?user_id=${encodeURIComponent(userId)}`);
+  getSkills(userId: string, refresh = false): Promise<SkillsResponse> {
+    const pending = this.pendingSkills.get(userId);
+    if (pending && !refresh) return pending;
+    const url = `/agent/get_skills?user_id=${encodeURIComponent(userId)}${refresh ? "&refresh=true" : ""}`;
+    const request = this.requestJson<SkillsResponse>(url).finally(() => {
+      if (this.pendingSkills.get(userId) === request) this.pendingSkills.delete(userId);
+    });
+    this.pendingSkills.set(userId, request);
+    return request;
   }
 
   deleteSkill(userId: string, skillDir: string): Promise<BaseResponse> {
@@ -832,7 +962,7 @@ export class ApiClient {
     });
   }
 
-  listScheduledTasks(userId: string): Promise<{ tasks: ScheduledTask[] } & BaseResponse> {
+  listScheduledTasks(userId: string): Promise<{ tasks: ScheduledTask[]; default_timezone?: string } & BaseResponse> {
     return this.requestJson(`/tasks/list?user_id=${encodeURIComponent(userId)}`);
   }
 
@@ -885,7 +1015,7 @@ export class ApiClient {
     });
   }
 
-  async uploadDocs(userId: string, files: File[], docVersion = ""): Promise<BaseResponse & { doc_ids?: string[] }> {
+  async uploadDocs(userId: string, files: File[], docVersion = "", signal?: AbortSignal): Promise<BaseResponse & { doc_ids?: string[] }> {
     const form = new FormData();
     form.append("data", JSON.stringify({ user_id: userId, doc_version: docVersion.trim() }));
     files.forEach((file) => form.append("files", file));
@@ -893,6 +1023,7 @@ export class ApiClient {
     const response = await this.authenticatedFetch(`${this.baseUrl}/doc/upload_doc`, {
       method: "POST",
       body: form,
+      signal,
     });
     return this.readJson<BaseResponse & { doc_ids?: string[] }>(response);
   }

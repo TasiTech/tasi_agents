@@ -51,14 +51,3 @@ export function normalizeGeneratedLinks(text: string, baseUrl: string, userId: s
     return file ? buildFileUrl(baseUrl, userId, "download", { path: file.path }) : url;
   });
 }
-
-export function generatedPreviewKind(filename: string): "office" | "image" | "video" | "pdf" | "text" | undefined {
-  const ext = filename.toLowerCase().split(".").pop();
-  if (!ext) return;
-  if (["docx", "pptx", "xlsx"].includes(ext)) return "office";
-  if (["png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "avif", "ico"].includes(ext)) return "image";
-  if (ext === "pdf") return "pdf";
-  if (ext === "mp4") return "video";
-  if (["txt", "md", "markdown", "csv", "tsv", "json", "jsonl", "html", "htm", "xml", "yaml", "yml", "log",
-    "py", "js", "jsx", "ts", "tsx", "css", "sql", "sh", "toml", "ini", "r", "java", "c", "cpp", "h", "go", "rs"].includes(ext)) return "text";
-}

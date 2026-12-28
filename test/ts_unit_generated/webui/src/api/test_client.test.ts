@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 
 const SOURCE_FILE = "src/webui/src/api/client.ts";
-const EXPECTED_FUNCTIONS = [];
+const EXPECTED_FUNCTIONS = ["filenameFromContentDisposition", "normalizeResponseLanguage", "readCsrfCookie", "withoutSandboxOverrides"];
 
 function readSource(): string {
   const projectRoot = process.env.PROJECT_ROOT;
@@ -39,4 +39,23 @@ describe(SOURCE_FILE, () => {
     expect(actual).toEqual(EXPECTED_FUNCTIONS);
   });
 
+  it("function exists #0001: filenameFromContentDisposition", () => {
+    const actual = extractFunctionNames(readSource());
+    expect(actual).toContain("filenameFromContentDisposition");
+  });
+
+  it("function exists #0002: normalizeResponseLanguage", () => {
+    const actual = extractFunctionNames(readSource());
+    expect(actual).toContain("normalizeResponseLanguage");
+  });
+
+  it("function exists #0003: readCsrfCookie", () => {
+    const actual = extractFunctionNames(readSource());
+    expect(actual).toContain("readCsrfCookie");
+  });
+
+  it("function exists #0004: withoutSandboxOverrides", () => {
+    const actual = extractFunctionNames(readSource());
+    expect(actual).toContain("withoutSandboxOverrides");
+  });
 });

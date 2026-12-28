@@ -6,15 +6,19 @@ import json
 import time
 import zipfile
 from io import BytesIO
+from unittest.mock import Mock
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
-from fastapi import FastAPI, WebSocket
+from fastapi import FastAPI, HTTPException, Response, WebSocket
+from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
 from src.app import app
-from src.api import security
-from src.api.sys_api import settings_api, llm_api, user_api, kb_api
+from src.api import onlyoffice, security
+from src.api.sys_api import file_api, settings_api, llm_api, user_api, kb_api
+from test.test_api_docs_sync import iter_api_routes
 
 
 class MemoryDatabase:
@@ -45,6 +49,32 @@ class MemoryDatabase:
 
     def sadd(self, key, value):
         self.values.setdefault(key, set()).add(value)
+
+
+def test_authentication_service_rejects_failed_token_persistence_and_expired_access(server, monkeypatch):
+    _, database, store, _ = server
+    response = Response()
+    monkeypatch.setattr(database, "set", Mock(return_value=False))
+    with pytest.raises(HTTPException) as unavailable:
+        security.create_browser_session(response, store["users"]["alice"])
+    assert unavailable.value.status_code == 503 and "set-cookie" not in response.headers
+    with pytest.raises(HTTPException) as expired:
+        security._issue_browser_access(response, {"expires_at": time.time() - 1}, "fixture")
+    assert expired.value.status_code == 401 and "set-cookie" not in response.headers
+
+
+def test_authentication_reports_invalid_credentials_origin_and_unbound_identity(server, monkeypatch):
+    client, _, _, _ = server
+    invalid_scheme = client.get("/user/session", headers={"Authorization": "Basic fixture"})
+    assert invalid_scheme.status_code == 401 and invalid_scheme.headers["www-authenticate"] == "Bearer"
+    assert client.post("/user/login", headers={"Sec-Fetch-Site": "cross-site"},
+                       json={"username": "alice", "password": "test-password"}).status_code == 403
+    with pytest.raises(HTTPException) as anonymous:
+        security.bind_user_id(None)
+    assert anonymous.value.status_code == 401
+    monkeypatch.setenv("TASI_ALLOWED_ORIGINS", "*")
+    with pytest.raises(RuntimeError, match="explicit origins"):
+        security.allowed_origins()
 
 
 @pytest.fixture
@@ -100,16 +130,120 @@ def login(client, username="alice"):
 
 def test_every_http_route_denies_anonymous_requests(server):
     client, _, _, _ = server
-    for path, methods in app.openapi()["paths"].items():
-        for method in methods:
-            if (method.upper(), path) in security.PUBLIC_ROUTES:
-                continue
-            response = client.request(method, path, json={})
-            assert response.status_code == 401, (method, path, response.text)
-    assert client.get("/settings/get?user_id=default_user").status_code == 401
-    assert client.get("/llm/get_llms").status_code == 401
-    assert client.put("/settings/update", json={"settings": {}}).status_code == 401
+    routes = {
+        (method, path)
+        for path, route in iter_api_routes(app.router.routes)
+        if isinstance(route, APIRoute)
+        for method in route.methods
+    }
+    assert {("GET", "/settings/get"), ("PUT", "/settings/update"), ("GET", "/llm/get_llms")} <= routes
+    for method, path in sorted(routes - security.PUBLIC_ROUTES):
+        response = client.request(method, path, json={})
+        assert response.status_code == 401, (method, path, response.text)
     assert client.get("/").status_code == 200
+
+
+def test_login_brand_is_public_filtered_and_reflects_admin_updates(server):
+    client, _, _, config = server
+    config["brand"].update({
+        "name": "Arena Ensemble",
+        "logo_text": "AE",
+        "tagline_zh": "企业智能体空间",
+        "logo_url": "https://example.com/logo.png?token=fixture-secret",
+        "private_settings": {"password": "fixture-private"},
+    })
+    response = client.get("/settings/brand")
+    assert response.status_code == 200
+    assert response.headers["cache-control"] == "no-store"
+    assert response.json() == {"brand": {
+        "name": "Arena Ensemble", "logo_text": "AE", "tagline_zh": "企业智能体空间",
+    }}
+    assert client.get("/settings/get").status_code == 401
+    assert client.put("/settings/brand", json={"name": "Unauthorized"}).status_code == 401
+
+    headers = login(client, "admin")
+    updated = {"name": "Team Workspace", "logo_url": "/branding/logo.png", "logo_text": "TW"}
+    assert client.put("/settings/update", headers=headers, json={"settings": {"brand": updated}}).status_code == 200
+    client.cookies.clear()
+    assert client.get("/settings/brand").json() == {"brand": updated}
+
+
+def test_unconfigured_office_viewer_keeps_legacy_capability_response(server, monkeypatch):
+    client, _, _, _ = server
+    for name in ("TASI_ONLYOFFICE_URL", "TASI_ONLYOFFICE_SOURCE_URL", "TASI_ONLYOFFICE_JWT_SECRET"):
+        monkeypatch.delenv(name, raising=False)
+    params = {"path": "example.docx"}
+    headers = login(client)
+    route = "/file/onlyoffice/config"
+    assert client.post(route, json=params, headers=headers).json() == {"provider": "browser"}
+    monkeypatch.setenv("TASI_ONLYOFFICE_URL", "https://office.example.test")
+    assert client.post(route, json=params, headers=headers).status_code == 503
+
+
+def test_onlyoffice_view_uses_original_bytes_and_requires_a_scoped_download(server, monkeypatch, tmp_path):
+    client, database, _, _ = server
+    monkeypatch.setenv("TASI_ONLYOFFICE_URL", "https://office.example.test")
+    monkeypatch.setenv("TASI_ONLYOFFICE_SOURCE_URL", "http://api:10706")
+    monkeypatch.setenv("TASI_ONLYOFFICE_JWT_SECRET", "temporary-test-secret-for-onlyoffice-signatures")
+    monkeypatch.setattr(file_api, "database_client", database)
+    monkeypatch.setattr(file_api, "get_user_workspace_root", lambda user_id, **_: tmp_path / user_id)
+    memory = BytesIO()
+    with zipfile.ZipFile(memory, "w") as container:
+        container.writestr("[Content_Types].xml", "<Types/>")
+    original = memory.getvalue()
+    for owner in ("alice", "bob"):
+        workspace = tmp_path / owner
+        workspace.mkdir()
+        for extension in onlyoffice.DOCUMENT_TYPES:
+            (workspace / f"报告.{extension}").write_bytes(original)
+
+    viewer = onlyoffice.OnlyOffice.from_env()
+    alice = login(client, "alice")
+    route = "/file/onlyoffice/config"
+    monkeypatch.setattr(database, "hget", lambda key, doc_id: {
+        "doc_name": "报告.docx", "doc_location": str(tmp_path / "alice" / "报告.docx"),
+    } if (key, doc_id) == ("documents_alice", "attachment-id") else None, raising=False)
+    assert client.post(route, headers=alice, json={"doc_id": "attachment-id"}).json()["config"]["document"]["title"] == "报告.docx"
+    for extension, kind in onlyoffice.DOCUMENT_TYPES.items():
+        response = client.post(route, headers=alice, json={"path": f"报告.{extension}"})
+        assert response.status_code == 200
+        result = response.json()
+        config = result["config"]
+        assert result["provider"] == "onlyoffice"
+        assert result["script_url"] == "https://office.example.test/web-apps/apps/api/documents/api.js"
+        assert config["documentType"] == kind
+        document = config["document"]
+        assert document["fileType"] == extension
+        assert document["permissions"]["edit"] is False
+        assert config["editorConfig"]["mode"] == "view"
+        assert config["editorConfig"]["customization"]["anonymous"] == {"request": False}
+        assert config["editorConfig"]["customization"]["zoom"] == {"pptx": -1, "docx": -2, "xlsx": 100}[extension]
+        assert "callbackUrl" not in config["editorConfig"]
+        assert onlyoffice._decode_segment(config["token"].split(".")[1])["document"] == document
+        url = urlsplit(document["url"])
+        request_url = f"{url.path}?{url.query}"
+        assert client.get(request_url).status_code == 403
+        assert client.get(request_url, headers={"Authorization": "Bearer " + config["token"]}).status_code == 403
+        outbox = viewer.sign({"exp": int(time.time()) + 180, "operation": "download", "payload": {"url": document["url"]}})
+        response = client.get(request_url, headers={"Authorization": "Bearer " + outbox})
+        assert response.status_code == 200 and response.content == original
+        assert response.headers["cache-control"] == "private, no-store"
+
+    assert client.post(route, headers=alice, json={"user_id": "bob", "path": "报告.xlsx"}).status_code == 403
+    wrong_url = viewer.sign({"exp": int(time.time()) + 180, "payload": {"url": document["url"] + "extra"}})
+    assert client.get(request_url, headers={"Authorization": "Bearer " + wrong_url}).status_code == 403
+    (tmp_path / "alice" / document["title"]).write_bytes(original + b"changed")
+    assert client.get(request_url, headers={"Authorization": "Bearer " + outbox}).status_code == 410
+    refreshed = client.post(route, headers=alice, json={"path": document["title"]}).json()["config"]
+    assert refreshed["document"]["key"] != document["key"]
+
+    bob = login(client, "bob")
+    assert client.post(route, headers=bob, json={"doc_id": "attachment-id"}).status_code == 404
+    bob_config = client.post(route, headers=bob, json={"path": document["title"]}).json()["config"]
+    assert bob_config["document"]["key"] != document["key"]
+    ticket = parse_qs(url.query)["ticket"][0]
+    database.values[onlyoffice.grant_key(ticket)]["expires_at"] = 0
+    assert client.get(request_url, headers={"Authorization": "Bearer " + outbox}).status_code == 410
 
 
 def test_session_is_opaque_and_logout_revokes_it(server):
@@ -261,7 +395,57 @@ def test_settings_write_returns_only_credential_status_and_blank_keeps_new_value
         assert "replacement-test-key" not in response.text and "nested-test-key" not in response.text
         public = response.json()["settings"]["embedding"]["params"]
         assert "api_key" not in public and public["api_key_configured"] is True
-        assert public["extra_body"]["items"] == [{"apiKey_configured": True}]
+        assert "extra_body" not in public and response.json()["settings"]["embedding"]["extra_params_configured"] is True
+        assert config["embedding"]["params"]["extra_body"]["items"][0]["apiKey"] == "nested-test-key"
+
+
+@pytest.mark.parametrize("section", ["llms", "live_models"])
+def test_model_generation_settings_round_trip_without_overwriting_existing_options(server, section):
+    client, _, _, config = server
+    config[section] = {
+        "model": {"vendor": "openai", "api_key": "test-model-key", "timeout": 17, "extra_body": {"seed": 3}},
+        "other": {"vendor": "openai", "generation": {"temperature": 1.2}},
+    }
+    headers = login(client, "admin")
+    initial = client.get("/settings/get", headers=headers)
+    assert initial.status_code == 200
+    visible = initial.json()["settings"][section]
+    generation = {
+        "temperature": 0, "top_p": 0.8, "max_completion_tokens": 512,
+        "frequency_penalty": -0.5, "presence_penalty": 0.1,
+    }
+    for expected in (generation, {}):
+        visible["model"]["generation"] = expected
+        response = client.put("/settings/update", headers=headers, json={"settings": {section: visible}})
+        assert response.status_code == 200, response.text
+        reloaded = client.get("/settings/get", headers=headers)
+        assert reloaded.status_code == 200
+        models = reloaded.json()["settings"][section]
+        assert models["model"]["generation"] == expected
+        assert models["model"]["timeout"] == 17
+        assert models["other"]["generation"] == {"temperature": 1.2}
+        assert config[section]["model"]["extra_body"] == {"seed": 3}
+        assert config[section]["model"]["api_key"] == "test-model-key"
+        assert "test-model-key" not in response.text and "test-model-key" not in reloaded.text
+
+
+@pytest.mark.parametrize("generation", [
+    [], {"temperature": True}, {"temperature": 2.1}, {"top_p": -0.1},
+    {"max_completion_tokens": 1.5}, {"presence_penalty": 3}, {"model": "other"},
+])
+def test_invalid_model_generation_settings_leave_the_previous_config_intact(server, generation):
+    client, _, _, config = server
+    before = copy.deepcopy(config)
+    headers = login(client, "admin")
+    models = {"model": {"vendor": "openai", "generation": generation}}
+    for path, body in (
+        ("/settings/update", {"settings": {"llms": models}}),
+        ("/settings/update", {"settings": {"live_models": models}}),
+        ("/llm/update_llm_configs", {"llms": models}),
+    ):
+        response = client.put(path, headers=headers, json=body)
+        assert response.status_code == 400, response.text
+        assert config == before
 
 
 def test_settings_failures_keep_credentials_out_of_logs(server, monkeypatch, caplog):
@@ -319,11 +503,14 @@ def test_cross_origin_and_disabled_registration(server):
     assert client.get("/settings/get", headers={"Origin": "https://evil.example"}).headers.get("access-control-allow-origin") is None
 
 
-def test_login_is_rate_limited(server):
+def test_login_is_rate_limited(server, monkeypatch):
     client, _, _, _ = server
     for _ in range(10):
         assert client.post("/user/login", json={"username": "alice", "password": "wrong"}).status_code == 401
+    read_accounts = Mock(side_effect=AssertionError("Rate-limited requests must not load accounts"))
+    monkeypatch.setattr(user_api, "_read_user_store", read_accounts)
     assert client.post("/user/login", json={"username": "alice", "password": "test-password"}).status_code == 429
+    read_accounts.assert_not_called()
 
 
 def test_knowledge_base_membership_and_shared_backend_collisions(server):
@@ -375,6 +562,7 @@ def test_users_upload_personal_skills_without_installing_dependencies(server, mo
                            files={"files": ("example.zip", archive_content, "application/zip")})
 
     assert upload("bob", archive.getvalue()).status_code == 403
+    assert "example" not in client.get("/agent/get_skills?user_id=alice", headers=headers).json()["skills"]
     response = upload("alice", archive.getvalue())
     assert response.status_code == 200, response.text
     assert response.json()["uploaded_skills"] == ["example"]
@@ -388,6 +576,11 @@ def test_users_upload_personal_skills_without_installing_dependencies(server, mo
     assert files["scripts/check.py"] == "print('inside the session')"
     assert not vm_client._skill_bundles(selection, "bob")
     assert not vm_client._skill_bundles({"skills": []}, "alice")
+    response = client.request("DELETE", "/agent/delete_skills", headers=headers, json={
+        "user_id": "alice", "skill_dir": skills["skill_details"]["example"]["skill_dir"],
+    })
+    assert response.status_code == 200, response.text
+    assert "example" not in client.get("/agent/get_skills?user_id=alice", headers=headers).json()["skills"]
     assert upload("alice", b"invalid zip").status_code == 400
 
 
@@ -616,7 +809,7 @@ def test_llm_updates_keep_blank_credentials_and_clear_only_explicit_paths(server
     model = models["model"]
     assert "api_key" not in model and "headers" not in model
     assert model["api_key_configured"] is True and model["headers_configured"] is True
-    assert model["extra_body"] == {"options": [{"apiKey_configured": True}], "max_tokens": 200}
+    assert "extra_body" not in model and model["extra_body_configured"] is True
     assert client.put("/llm/update_llm_configs", headers=headers, json={"llms": models}).status_code == 200
     assert config["llms"]["model"]["api_key"] == "cloud-secret"
     assert config["llms"]["model"]["extra_body"]["options"] == [{"apiKey": "nested-key"}]

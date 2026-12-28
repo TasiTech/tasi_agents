@@ -1,4 +1,5 @@
 from __future__ import annotations
+from src.agent.runtime.steering import SteeringUpdate
 
 import asyncio
 import inspect
@@ -92,8 +93,13 @@ class LlmNode(WorkflowNode):
     def run(self, context: WorkflowRuntimeContext) -> Generator[ChunkMessage, None, NodeResult]:
         output_parts: list[str] = []
         streaming = self.stream_enabled()
-        for chunk in self.iter_chunks(context, self.build_messages(context)):
-            if chunk.data_type == "reasoning_content":
+        for chunk in self.iter_chunks(context, self.build_messages(context), steering=True):
+            if chunk.data_type == "followup_turn":
+                if streaming and output_parts:
+                    context.agent._persist_session_assistant_message("".join(output_parts))
+                output_parts.clear()
+                yield chunk
+            elif chunk.data_type == "reasoning_content":
                 yield chunk
             else:
                 output_parts.append(str(chunk.content))
@@ -120,9 +126,13 @@ class LlmNode(WorkflowNode):
         )
         return context.agent._build_messages(user_prompt, system_prompt, history=context.history)
 
-    def iter_chunks(self, context: WorkflowRuntimeContext, messages: List[Dict[str, Any]]) -> Iterable[ChunkMessage]:
-        response = context.agent._call_llm(messages, **context.agent._reasoning_llm_kwargs(default=False))
+    def iter_chunks(self, context: WorkflowRuntimeContext, messages: List[Dict[str, Any]], *, steering=False) -> Iterable[ChunkMessage]:
+        response = context.agent._call_llm(messages, steering=steering, **context.agent._reasoning_llm_kwargs(default=False))
         for chunk in response:
+            if isinstance(chunk, SteeringUpdate):
+                context.apply_live_input(chunk)
+                yield from chunk.chunks(context.agent.name)
+                continue
             if not getattr(chunk, "choices", None):
                 continue
             choice = chunk.choices[0]

@@ -52,7 +52,7 @@
 .workspace-redesign :is(.card, .agent-card, .skill-card, .workflow-builder, .workflow-toolbar, .workflow-meta, .workflow-ai-designer, .chat-content-grid) { border-radius: var(--radius); box-shadow: var(--shadow); }
 .workspace-redesign .card { padding: 24px; }
 .workspace-redesign input:not(.ant-input):not([type="checkbox"]):not([type="radio"]):not([type="range"]),
-.workspace-redesign textarea:not(.ant-input),
+.workspace-redesign textarea:not(.ant-input, .chat-input-shell > textarea),
 .workspace-redesign select { background: var(--bg-secondary); border-radius: 6px; font-size: 13px; }
 .workspace-redesign input::placeholder, .workspace-redesign textarea::placeholder { color: var(--text-muted); }
 .workspace-redesign button:not(.ant-btn) { font-weight: 500; }
@@ -126,7 +126,6 @@
 .workspace-redesign .chat-header { min-height: 70px; }
 .workspace-redesign .chat-session-title { font-weight: 600; }
 .workspace-redesign .message.user { background: var(--bg-tertiary); border-color: var(--border); }
-.workspace-redesign .chat-input-composer textarea { background: var(--surface-soft); border-radius: 10px; }
 
 @media (min-width: 992px) {
   .workspace-redesign:not(.sidebar-collapsed) .logo-copy { display: block; }

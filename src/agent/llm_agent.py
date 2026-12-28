@@ -6,8 +6,13 @@ from typing import Any, Dict, List, Optional, Union
 from src.agent.agent_interface import Agent
 from src.agent.base_agent import BaseAgent, agent_runtime_args_from_config
 from src.agent.providers.llm.response import ThinkStreamFilter, strip_think_content
+from src.agent.runtime.steering import SteeringUpdate
 from src.agent.tools.base_tool import BaseTool
 from src.common import logger
+from src.common.citations import (
+    annotate_used_citations, citation_prompt_instructions, citation_source_links,
+    citations_from_session_context, format_kb_context,
+)
 from src.common.messages import ChunkMessage
 
 
@@ -49,6 +54,17 @@ class LLMAgent(BaseAgent):
     def generate(self, query: str, history: Optional[List[Dict[str, Any]]] = None):
         """Stream a direct LLM response without any tool-calling loop."""
         system_instruction = self._get_context(query, use_emotion=self.use_emotion, language=self.language)
+        if self.args.get("_route_direct"):
+            system_instruction += (
+                "\n\nThis turn has no external retrieval or execution. Use information supplied in the conversation. "
+                "When a task requires verifying current, private, or local facts or performing an action, "
+                "state what you cannot verify or do. Ask for a source or missing detail when it would let you answer."
+            )
+        sources = citation_source_links(citations_from_session_context(history), user_id=self.user_id)
+        if sources:
+            system_instruction += "\n\n" + citation_prompt_instructions()
+            if any(source.get("content") for source in sources):
+                system_instruction += "\n\n## Session Attachment Sources\n" + format_kb_context([], sources)
         messages = self._build_messages(query, system_instruction, history=history)
 
         logger.info("LLMAgent generate called with %s messages.", len(messages))
@@ -60,8 +76,25 @@ class LLMAgent(BaseAgent):
         think_filter = ThinkStreamFilter()
 
         try:
-            response = self._call_llm(messages, **self._reasoning_llm_kwargs(default=False))
+            response = self._call_llm(messages, steering=True, **self._reasoning_llm_kwargs(default=False))
             for chunk in response:
+                if isinstance(chunk, SteeringUpdate):
+                    if full_response_content:
+                        citations = annotate_used_citations(full_response_content, sources)
+                        if citations:
+                            yield ChunkMessage(chunk_type="final_chunk", data_type="citations",
+                                               content=json.dumps(citations, ensure_ascii=False),
+                                               time=str(datetime.datetime.now()), agent_name=self.name)
+                        self._persist_session_assistant_message(
+                            full_response_content, reasoning_content=full_reasoning_content,
+                            extra={"citations": citations} if citations else None,
+                        )
+                    full_response_content = full_reasoning_content = pending_emotion_text = ""
+                    emotion_value = None
+                    think_filter = ThinkStreamFilter()
+                    query = chunk.messages[-1]["text"]
+                    yield from chunk.chunks(self.name)
+                    continue
                 if not chunk.choices:
                     continue
                 choice = chunk.choices[0]
@@ -114,8 +147,15 @@ class LLMAgent(BaseAgent):
         try:
             if full_response_content:
                 full_response_content = strip_think_content(full_response_content) or ""
+                citations = annotate_used_citations(full_response_content, sources)
+                extra = {"citations": citations} if citations else {}
+                if citations:
+                    yield ChunkMessage(chunk_type="final_chunk", data_type="citations",
+                                       content=json.dumps(citations, ensure_ascii=False),
+                                       time=str(datetime.datetime.now()), agent_name=self.name)
                 followup_questions = self._generate_followup_questions(query, full_response_content, history=history)
                 if followup_questions:
+                    extra["followup_questions"] = followup_questions
                     yield ChunkMessage(
                         chunk_type="final_chunk",
                         data_type="followup_questions",
@@ -126,7 +166,7 @@ class LLMAgent(BaseAgent):
                 self._persist_session_assistant_message(
                     full_response_content,
                     reasoning_content=full_reasoning_content,
-                    extra={"followup_questions": followup_questions} if followup_questions else None,
+                    extra=extra or None,
                 )
                 self._save_to_memory(
                     [

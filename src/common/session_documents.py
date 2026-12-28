@@ -43,6 +43,20 @@ def _coerce_doc_info(raw_doc_info: Any) -> Dict[str, Any]:
     return {}
 
 
+def bind_local_chat_attachments(user_id: str, session_id: str, doc_ids: List[str]) -> List[Dict[str, Any]]:
+    attachments = []
+    for doc_id in dict.fromkeys(doc_ids):
+        info = _coerce_doc_info(database_client.hget(f"documents_{user_id}", doc_id))
+        if info.get("user_id") != user_id or info.get("doc_id") != doc_id or not info.get("doc_name"):
+            raise ValueError("Attachment not available to this user")
+        name = info["doc_name"]
+        attachments.append({"doc_id": doc_id, "filename": name, "size_bytes": info.get("size"),
+                            "kind": "image" if is_image_document(name) else "document"})
+    add_docs_to_session_context(user_id=user_id, session_id=session_id,
+                                doc_ids=list(dict.fromkeys(doc_ids)), attachments=attachments)
+    return attachments
+
+
 def _read_s3_document(location: str) -> bytes:
     bucket, _, key = location.partition("/")
     if not bucket or not key:
@@ -111,6 +125,7 @@ def collect_session_image_content_parts(
     history: Optional[List[Dict[str, Any]]],
     max_images: int = SESSION_CONTEXT_MAX_IMAGES,
     max_image_bytes: int = SESSION_CONTEXT_MAX_IMAGE_BYTES,
+    citation_ids: Optional[Dict[str, str]] = None,
 ) -> List[Dict[str, Any]]:
     if max_images <= 0:
         return []
@@ -158,7 +173,9 @@ def collect_session_image_content_parts(
             if not media_type.startswith("image/"):
                 media_type = _guess_image_media_type(filename)
             encoded = base64.b64encode(image_bytes).decode("ascii")
-            content_parts.append({"type": "text", "text": f"Session image attachment: {filename}"})
+            citation_id = (citation_ids or {}).get(doc_id)
+            label = f"Citation ID: {citation_id} | " if citation_id else ""
+            content_parts.append({"type": "text", "text": f"{label}Session image attachment: {filename}"})
             content_parts.append({"type": "image_url", "image_url": {"url": f"data:{media_type};base64,{encoded}"}})
         except Exception as e:
             logger.warning("Failed to attach session image %s to LLM context: %s", doc_id, e)
@@ -233,7 +250,7 @@ def _extract_document_context(path: Path, output_dir: Path) -> str:
     return f"Unsupported attachment type for session context extraction: {suffix or '(no extension)'}"
 
 
-def _render_session_context(docs: List[Dict[str, Any]]) -> str:
+def _render_session_context(docs: List[Dict[str, Any]], excerpts: Dict[str, Dict[str, int]]) -> str:
     lines: List[str] = [
         "## Session Document Context",
         "The user uploaded these documents for the current session. Treat them as user-provided source material when relevant.",
@@ -248,10 +265,15 @@ def _render_session_context(docs: List[Dict[str, Any]]) -> str:
         if remaining <= 0:
             lines.append("", "<!-- additional session documents omitted because of context limit -->")
             break
-        clipped = content[:remaining]
+        clipped = content[:remaining].rstrip()
+        doc_id = item.get("doc_id")
+        lines.extend(["", f"### {filename}", "```markdown"])
+        if doc_id and item.get("has_source_text"):
+            start = sum(len(line) + 1 for line in lines)
+            excerpts[doc_id] = {"start": start, "end": start + len(clipped)}
         if len(content) > remaining:
             clipped = f"{clipped}\n<!-- truncated -->"
-        lines.extend(["", f"### {filename}", "```markdown", clipped.strip(), "```"])
+        lines.extend([clipped, "```"])
         if item.get("doc_id"):
             from src.agent.sandbox.files import attachment_path
             lines.append("Sandbox relative file path (automatically imported when sandbox execution is enabled): "
@@ -288,7 +310,12 @@ def add_docs_to_session_context(
                 filename = str(doc_info.get("doc_name") or clean_doc_id)
                 path = _local_doc_path(doc_info, temp_dir)
                 content = _extract_document_context(path, temp_dir / "parsed" / clean_doc_id)
-                docs_for_prompt.append({"doc_id": clean_doc_id, "filename": filename, "content": content})
+                suffix = path.suffix.lower()
+                has_source_text = (
+                    suffix in {".pdf", ".docx", ".xlsx", ".pptx"} or is_text_document(path.name)
+                ) and not content.startswith(("(PDF text extraction failed:", "(No extractable PDF text"))
+                docs_for_prompt.append({"doc_id": clean_doc_id, "filename": filename, "content": content,
+                                        "has_source_text": has_source_text})
                 doc_results.append(
                     SessionContextDoc(
                         doc_id=clean_doc_id,
@@ -309,7 +336,8 @@ def add_docs_to_session_context(
                     )
                 )
 
-    context_text = _render_session_context(docs_for_prompt)
+    excerpts: Dict[str, Dict[str, int]] = {}
+    context_text = _render_session_context(docs_for_prompt, excerpts)
     if docs_for_prompt and context_text:
         append_history_record(
             SESSION_CONTEXT_RECORD_TYPE,
@@ -320,6 +348,7 @@ def add_docs_to_session_context(
             extra={
                 "doc_ids": [doc["doc_id"] for doc in docs_for_prompt],
                 "attachments": attachments or [],
+                "source_excerpts": excerpts,
             },
         )
 

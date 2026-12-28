@@ -33,8 +33,9 @@ class SkillTool(BaseTool):
         self._metadata = sanitize_metadata(metadata or {})
         self._metadata.setdefault("name", self._display_name)
         self._metadata.setdefault("tool_name", self._name)
+        self.catalog_manifest: Optional[str] = None
 
-        processed_content = self._process_skill_paths(content, self._skill_dir) if self._skill_dir else content
+        processed_content = self._process_skill_paths(content, self._skill_dir) if self._skill_dir and content else content
         # 去除 content 中的 emoji
         self._content = strip_emojis(processed_content)
 
@@ -170,34 +171,38 @@ class SkillTool(BaseTool):
         )
 
     @classmethod
-    def from_directory(cls, skill_path: str | Path) -> "SkillTool":
-        if not os.path.isdir(skill_path):
-            raise ValueError(f"Skill path {skill_path} is not a directory.")
-
-        if "SKILL.md" not in os.listdir(skill_path):
-            raise ValueError(f"SKILL.md not found in {skill_path}.")
+    def from_directory(cls, skill_path: str | Path, *, catalog_only: bool = False) -> "SkillTool":
+        # The catalog walk has already checked the directory and manifest filename.
+        if not catalog_only:
+            if not os.path.isdir(skill_path):
+                raise ValueError(f"Skill path {skill_path} is not a directory.")
+            if "SKILL.md" not in os.listdir(skill_path):
+                raise ValueError(f"SKILL.md not found in {skill_path}.")
 
         skill_md_file = os.path.join(skill_path, "SKILL.md")
 
         try:
-            with open(skill_md_file, "r", encoding="utf-8-sig") as f:
+            with open(skill_md_file, "r", encoding="utf-8") as f:
                 content = f.read()
-            metadata, body = cls.parse_manifest(content)
+            metadata, body = cls.parse_manifest(content.removeprefix("\ufeff"))
 
             parameters = metadata.get("parameters", {})
             execution = metadata.get("execution", {})
             allowed_tools = metadata.get("allowed_tools", [])
 
-            return cls(
+            tool = cls(
                 name=metadata["name"],
                 description=metadata["description"],
                 parameters=parameters,
                 execution=execution,
-                content=body,
+                content="" if catalog_only else body,
                 allowed_tools=allowed_tools,
                 metadata=metadata,
                 skill_dir=str(skill_path),
             )
+            if catalog_only:
+                tool.catalog_manifest = content
+            return tool
 
         except Exception as e:
             logger.error(f"Failed to load skill from {skill_path}: {e} \n {traceback.format_exc()}")

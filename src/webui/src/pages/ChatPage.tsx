@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ClipboardEvent, type SetStateAction } from "react";
 import { Alert, Modal, Select } from "antd";
 import { ApiClient, type ConversationProject } from "../api/client";
 import type { AppResponseMessage, HistoryRecord, TranslateFn } from "../types";
@@ -8,14 +8,22 @@ import {
 } from "../utils/chatAvailability";
 import {
   appendReplyChunk, emptyReply, isAsrChunk, isReasoningDataType, isToolFailureText,
-  mergeStreamingToolEvents, replyParts, stringifyToolValue, toolEventsFromIntermediateChunk, type UiToolEvent,
+  mergeStreamingToolEvents, replyParts, stringifyToolValue, toolEventsFromIntermediateChunk,
+  toolTraceElapsedSeconds, type RecoveredRun, type UiToolEvent,
 } from "../utils/replyTimeline";
 import { extractArtifactLinks, fileLinkName } from "../utils/artifacts";
 import { generatedFileFromUrl, generatedFilesInText, normalizeGeneratedLinks, type GeneratedFile } from "../utils/generatedFiles";
 import BackgroundRunPanel from "../components/BackgroundRunPanel";
 import GeneratedFilesDrawer, { GeneratedFileCards } from "../components/GeneratedFiles";
 import LiveTaskPanel from "../components/LiveTaskPanel";
+import AgentMentionInput from "../components/AgentMentionInput";
+import ChatComposerAttachments, { type ComposerAttachment } from "../components/ChatComposerAttachments";
+import { AUTO_AGENT, readAgentMention } from "../utils/agentMention";
+import { FilePreviewDialog } from "../components/FilePreview";
+import { fileFromRenderUrl, filePreviewKind, type PreviewFile } from "../utils/filePreview";
 import { normalizeMarkdownForRender, renderMarkdownToHtml } from "../utils/markdown";
+import { cleanAssistantTimeline, stripAssistantToolMarkup } from "../utils/toolMarkup";
+import { buildCitationView, citationExcerpt, replaceCitationMarkers, type CitationSource } from "../utils/chatCitations";
 import {
   PcmPlayer,
   base64ToBytes,
@@ -60,24 +68,6 @@ interface CitationStatus {
   message: string;
 }
 
-interface CitationSource {
-  id: string;
-  index?: number;
-  type?: string;
-  title?: string;
-  source_name?: string;
-  content?: string;
-  source_highlight?: string;
-  answer_highlight?: string;
-  answer_highlights?: string[];
-  used?: boolean;
-  url?: string;
-  render_url?: string;
-  download_url?: string;
-  doc_id?: string;
-  metadata?: Record<string, unknown>;
-}
-
 type FollowupQuestion = string;
 
 interface MicCaptureContext {
@@ -119,7 +109,6 @@ interface WindowWithPdfSavePicker extends Window {
 
 const DEFAULT_SESSION = "session";
 const SESSION_PREFIX = "session";
-const CHAT_AGENT_STORAGE_KEY = "tasi_chat_selected_agent";
 const CHAT_AGENT_REFRESH_INTERVAL_MS = 10000;
 
 function uuid(): string {
@@ -137,24 +126,6 @@ function recordOf(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
 }
 
-function readStoredChatAgent(): string {
-  try {
-    return window.localStorage.getItem(CHAT_AGENT_STORAGE_KEY) || "";
-  } catch {
-    return "";
-  }
-}
-
-function storeChatAgent(agentName: string): void {
-  try {
-    if (agentName) {
-      window.localStorage.setItem(CHAT_AGENT_STORAGE_KEY, agentName);
-    }
-  } catch {
-    // Browser storage may be unavailable in private or embedded contexts.
-  }
-}
-
 function agentClassOf(config?: Record<string, unknown>): string {
   return String(config?.agent_class || config?.class || "");
 }
@@ -163,33 +134,10 @@ function isHiddenChatAgent(config?: Record<string, unknown>): boolean {
   return Boolean(config?.hidden_from_chat || config?.internal);
 }
 
-function chooseChatAgent(
-  agentNames: string[],
-  agentConfigs: Record<string, Record<string, unknown>>,
-  preferredAgent = "",
-): string {
-  const available = agentNames.filter(Boolean);
-  if (!available.length) {
-    return "loop_agent";
-  }
-  if (preferredAgent && available.includes(preferredAgent)) {
-    return preferredAgent;
-  }
-  const storedAgent = readStoredChatAgent();
-  if (storedAgent && available.includes(storedAgent)) {
-    return storedAgent;
-  }
-  if (available.includes("loop_agent")) {
-    return "loop_agent";
-  }
-  const loopAgent = available.find((name) => agentClassOf(agentConfigs[name]) === "LoopAgent");
-  return loopAgent || available[0];
-}
-
 function historyAgentName(records: HistoryRecord[]): string {
   const nameOf = (record: HistoryRecord): string => {
     const name = String(record.agent_name || "").trim();
-    return ["asr", "tts", "tool", "system"].includes(name.toLowerCase()) ? "" : name;
+    return [AUTO_AGENT, "asr", "tts", "tool", "system"].includes(name.toLowerCase()) ? "" : name;
   };
   const isUser = (record: HistoryRecord) => record.role === "user" || ["user_text", "asr_text"].includes(record.type);
   let latestUser = -1;
@@ -282,8 +230,23 @@ interface MessageDisplayProps {
   onPreviewFile?: (file: GeneratedFile) => void;
 }
 
-function ToolTraceBlock({ events: timeline, tr, baseUrl, userId, onPreviewFile }: MessageDisplayProps & { events: UiToolEvent[] }): JSX.Element | null {
+function ToolTraceBlock({ events: timeline, active, tr, baseUrl, userId, onPreviewFile }: MessageDisplayProps & {
+  events: UiToolEvent[];
+  active?: boolean;
+}): JSX.Element | null {
   if (!timeline.length) return null;
+  const elapsed = toolTraceElapsedSeconds(timeline);
+  const minutes = Math.floor(elapsed / 60);
+  const seconds = elapsed % 60;
+  const duration = minutes
+    ? tr(`${minutes}m ${seconds}s`, `${minutes} 分 ${seconds} 秒`)
+    : tr(`${seconds}s`, `${seconds} 秒`);
+  const summary = active ? tr("Working", "处理中")
+    : elapsed ? tr(`Took ${duration}`, `用时 ${duration}`) : tr("Activity", "处理过程");
+  const downloads = Array.from(new Set(timeline
+    .filter(event => event.dataType === "tool_result")
+    .flatMap(event => extractArtifactLinks(event.content || "", { baseUrl, userId }).downloadUrls)))
+    .filter(url => !onPreviewFile || !generatedFileFromUrl(url, baseUrl, userId));
   const labels: Record<string, string> = {
     reasoning_content: tr("Thoughts", "思考内容"),
     tool_call: tr("Tool call", "工具调用"),
@@ -294,50 +257,75 @@ function ToolTraceBlock({ events: timeline, tr, baseUrl, userId, onPreviewFile }
   };
   return (
     <section className="message-tool-trace">
-      <div className="message-tool-trace-list">
-        {timeline.map((event) => {
-          const dataType = isReasoningDataType(event.dataType) ? "reasoning_content" : event.dataType || (event.args !== undefined ? "tool_call" : "tool_result");
-          const isCall = dataType === "tool_call";
-          const text = isCall ? stringifyToolValue(event.args) || event.content || "{}" : event.content || tr("No output", "无输出");
-          const title = labels[dataType] || tr("Process output", "过程输出");
-          const preview = [dataType === "reasoning_content" ? "" : event.toolName, text].filter(Boolean).join(" · ");
-          return (
-            <ProcessItem key={event.id} title={title} preview={preview} failed={!event.ok}>
-              {event.toolName && dataType !== "reasoning_content" && <div className="message-tool-section-label">{event.toolName}</div>}
-              <pre className="process-content" tabIndex={0} aria-label={title}>{text}</pre>
-            </ProcessItem>
-          );
-        })}
-      </div>
-      <div className="artifact-actions">
-        {Array.from(new Set(timeline.filter((event) => event.dataType === "tool_result").flatMap((event) => extractArtifactLinks(event.content || "", { baseUrl, userId }).downloadUrls)))
-          .filter((url) => !onPreviewFile || !generatedFileFromUrl(url, baseUrl, userId)).map((url) => (
+      <details className="message-tool-group">
+        <summary className="message-tool-group-summary" aria-label={tr(`Execution activity · ${summary}`, `任务过程 · ${summary}`)}>
+          <span>{summary}</span>
+          <span className="message-tool-chevron" aria-hidden="true">
+            <svg viewBox="0 0 24 24"><path d="m9 6 6 6-6 6" /></svg>
+          </span>
+        </summary>
+        <div className="message-tool-trace-list">
+          {timeline.map((event) => {
+            const dataType = isReasoningDataType(event.dataType) ? "reasoning_content" : event.dataType || (event.args !== undefined ? "tool_call" : "tool_result");
+            const isCall = dataType === "tool_call";
+            const text = isCall ? stringifyToolValue(event.args) || event.content || "{}" : event.content || tr("No output", "无输出");
+            const title = labels[dataType] || tr("Process output", "过程输出");
+            const preview = [dataType === "reasoning_content" ? "" : event.toolName, text].filter(Boolean).join(" · ");
+            return (
+              <ProcessItem key={event.id} title={title} preview={preview} failed={!event.ok}>
+                {event.toolName && dataType !== "reasoning_content" && <div className="message-tool-section-label">{event.toolName}</div>}
+                <pre className="process-content" tabIndex={0} aria-label={title}>{text}</pre>
+              </ProcessItem>
+            );
+          })}
+        </div>
+      </details>
+      {downloads.length > 0 && <div className="artifact-actions">
+        {downloads.map((url) => (
           <a key={url} href={url} target="_blank" rel="noreferrer">{fileLinkName(url, baseUrl, tr("Generated file", "生成文件"))}</a>
         ))}
-      </div>
+      </div>}
     </section>
   );
 }
 
-export function MessageTimeline({ content, events = [], reasoningContent, citations = [], ...display }: MessageDisplayProps & {
+export function MessageTimeline({ content, events = [], reasoningContent, citations, citationScope = "", streaming, ...display }: MessageDisplayProps & {
   content: string;
   events?: UiToolEvent[];
   reasoningContent?: string;
   citations?: CitationSource[];
+  citationScope?: string;
+  streaming?: boolean;
 }): JSX.Element {
   if (reasoningContent?.trim() && !events.some((event) => isReasoningDataType(event.dataType))) {
     events = [{ id: "legacy_reasoning", dataType: "reasoning_content", toolName: "", content: reasoningContent, status: "completed", ok: true }, ...events];
   }
+  const timeline = citations ? cleanAssistantTimeline(content, events) : { content, events };
   const files = display.onPreviewFile ? generatedFilesInText(
-    [content, ...events.filter((event) => event.dataType === "tool_result").map((event) => event.content)].join("\n"),
+    [timeline.content, ...events.filter((event) => event.dataType === "tool_result").map((event) => event.content)].join("\n"),
     display.baseUrl, display.userId,
   ) : [];
-  return <>{replyParts(content, events).map((part, index) => {
-    if ("events" in part) return <ToolTraceBlock key={part.events[0].id} events={part.events} {...display} />;
+  const citationView = citations && buildCitationView(timeline.content, citations, citationScope);
+  const parts = replyParts(timeline.content, timeline.events);
+  return <>{parts.map((part, index) => {
+    if ("events" in part) return (
+      <ToolTraceBlock key={part.events[0].id} events={part.events} active={streaming && index === parts.length - 1} {...display} />
+    );
     const text = normalizeGeneratedLinks(part.text, display.baseUrl, display.userId, Boolean(files.length));
     return text.trim() ? (
       <div key={`reply_${index}`} className="markdown-content"
-        dangerouslySetInnerHTML={{ __html: renderMessageMarkdown(text, citations) }} />
+        onClick={(event) => {
+          if (!(event.target instanceof Element)) return;
+          const link = event.target.closest<HTMLAnchorElement>("[data-citation-target]");
+          const target = link && document.getElementById(link.dataset.citationTarget || "");
+          const details = target?.closest("details");
+          if (!details || !target) return;
+          event.preventDefault();
+          details.open = true;
+          target.focus({ preventScroll: true });
+          target.scrollIntoView({ block: "nearest" });
+        }}
+        dangerouslySetInnerHTML={{ __html: renderMessageMarkdown(text, citationView, display.tr) }} />
     ) : null;
   })}{display.onPreviewFile && <GeneratedFileCards files={files} {...display} onPreview={display.onPreviewFile} />}</>;
 }
@@ -402,11 +390,11 @@ export function toUiMessages(records: HistoryRecord[]): UiMessage[] {
     if (isIntermediate(record)) {
       const offset = record.extra?.reply_offset;
       if (typeof offset === "number" && Number.isSafeInteger(offset) && offset >= replyOffset) replyOffset = offset;
-      append(toolEventsFromIntermediateChunk(text, dataType || "text"));
+      append(toolEventsFromIntermediateChunk(text, dataType || "text", record.time));
       continue;
     }
     if (type === "assistant_tool_calls" || (role === "assistant" && record.tool_calls?.length)) {
-      if (!rawReasoning && record.reasoning_content) append(toolEventsFromIntermediateChunk(record.reasoning_content, "reasoning_content"));
+      if (!rawReasoning && record.reasoning_content) append(toolEventsFromIntermediateChunk(record.reasoning_content, "reasoning_content", record.time));
       // Local LoopAgent stores each pre-tool reply on the assistant tool-call
       // record. A sandbox stores one combined answer with offsets on its events.
       if (text && !(record.extra?.suppress_reply ?? (record.source === "LiveAgent"))) {
@@ -430,7 +418,7 @@ export function toUiMessages(records: HistoryRecord[]): UiMessage[] {
       const savedEvents = Array.isArray(saved) ? saved.filter((event): event is UiToolEvent => Boolean(event) && typeof event === "object" && typeof event.id === "string" && typeof event.content === "string") : [];
       if (!text.trim() && !prefix && !pending.length && !savedEvents.length && !record.reasoning_content && !restoredCitations.length) continue;
       if (!rawReasoning && !savedEvents.length && record.reasoning_content && pending.length && record.source !== "vm") {
-        append(toolEventsFromIntermediateChunk(record.reasoning_content, "reasoning_content"));
+        append(toolEventsFromIntermediateChunk(record.reasoning_content, "reasoning_content", record.time));
       }
       const timeline = savedEvents.length ? savedEvents : pending;
       messages.push({ id: uuid(), role: "assistant", content: prefix + text, toolEvents: timeline, reasoningContent: timeline.some((event) => isReasoningDataType(event.dataType)) ? undefined : record.reasoning_content, extra });
@@ -442,6 +430,50 @@ export function toUiMessages(records: HistoryRecord[]): UiMessage[] {
   }
   flush();
   return messages;
+}
+
+export function recoveredHistoryIndex(records: HistoryRecord[], historyStartedAt: string | undefined, created: number): number {
+  const first = records.findIndex(({ time }) => {
+    if (!time) return false;
+    // Session history clock values have no timezone. Compare them in the
+    // server's clock so the user's browser timezone cannot move the boundary.
+    if (historyStartedAt && !/(?:Z|[+-]\d\d:\d\d)$/i.test(time)) return time >= historyStartedAt;
+    return Date.parse(time) >= Math.floor(created * 1000);
+  });
+  return first < 0 ? records.length : first;
+}
+
+export function mergeRecoveredTurns(history: UiMessage[], run: RecoveredRun): UiMessage[] {
+  const turns: UiMessage[][] = [[]];
+  for (const message of history) {
+    const turn = turns[turns.length - 1];
+    if (message.role === "user" && turn.length) turns.push([message]);
+    else turn.push(message);
+  }
+  return Array.from({ length: Math.max(turns.length, run.turns.length) }, (_, index) => {
+    const saved = turns[index] || [];
+    const live = run.turns[index];
+    if (!live) return saved;
+    const key = `${run.id}-${index}`;
+    const user = saved.find(message => message.role === "user");
+    const input: UiMessage[] = user ? [user] : live.input ? [{ id: `${key}-input`, role: "user", content: live.input }] : [];
+    const assistants = saved.filter(message => message.role === "assistant");
+    const last = assistants[assistants.length - 1];
+    const { content, events, reasoning } = live.reply;
+    const savedEventCount = assistants.reduce((sum, message) => sum + (message.toolEvents?.length || 0), 0);
+    // While the event connection catches up, keep the more complete saved view.
+    if ((!content && !events.length) || savedEventCount > events.length ||
+      assistants.reduce((sum, message) => sum + message.content.length, 0) > content.length) {
+      return [...input, ...assistants];
+    }
+    const extra = { ...last?.extra };
+    if (live.citations !== undefined) {
+      extra.citations = mergeCitationSources(citationsFromExtra(extra), parseCitationChunk(live.citations));
+      extra.citation_status = parseCitationStatus(live.citations) ?? extra.citation_status;
+    }
+    if (live.followupQuestions) extra.followup_questions = parseFollowupQuestionsChunk(live.followupQuestions);
+    return [...input, { id: key, role: "assistant" as const, content, toolEvents: events, reasoningContent: reasoning, extra }];
+  }).flat();
 }
 
 function normalizedHistoryText(value: string): string {
@@ -462,7 +494,9 @@ export function shouldUseAssistantFallback(nextRecords: HistoryRecord[], fallbac
   const savedOffsets = boundaries(remote);
   if ([...boundaries(local)].some(offset => offset > 0 && !savedOffsets.has(offset))) return true;
   const processCount = (messages: UiMessage[]) => messages.reduce((count, message) => count + (message.toolEvents?.length || 0), 0);
-  const citationIds = (messages: UiMessage[]) => new Set(messages.flatMap((message) => citationsFromExtra(message.extra).map((citation) => citation.id)));
+  const citationIds = (messages: UiMessage[]) => new Set(messages.flatMap(message =>
+    buildCitationView(message.content, citationsFromExtra(message.extra), message.id)
+      .groups.flatMap(group => group.references.map(reference => reference.citation.id))));
   const nextCitationIds = citationIds(nextMessages);
   const missingCitations = [...citationIds(fallbackMessages)].some((id) => !nextCitationIds.has(id));
   const statusCount = (messages: UiMessage[]) => messages.filter((message) => Boolean(message.extra?.citation_status)).length;
@@ -483,6 +517,20 @@ function uiMessagesToHistoryRecords(messages: UiMessage[], userId: string, sessi
     source: "webui_snapshot",
     extra: { ...(message.extra || {}), processEvents: message.toolEvents || [], snapshotIndex: index },
   }));
+}
+
+function streamedTurnRecords(
+  identity: Pick<HistoryRecord, "user_id" | "session_id" | "agent_name">, text: string, reply: typeof emptyReply,
+  extra: Record<string, unknown> | undefined, source: string, userExtra?: Record<string, unknown>,
+): HistoryRecord[] {
+  const base = { ...identity, time: new Date().toISOString(), source };
+  const records: HistoryRecord[] = [];
+  if (text.trim()) records.push({ ...base, type: "user_text", role: "user", text, extra: userExtra });
+  if (reply.content.trim() || reply.events.length) records.push({
+    ...base, type: "final_result", role: "assistant", text: reply.content, reasoning_content: reply.reasoning,
+    extra: { ...extra, processEvents: reply.events },
+  });
+  return records;
 }
 
 function extractRenderUrls(text: string, baseUrl = "", userId = "", extra?: Record<string, unknown>): string[] {
@@ -509,6 +557,22 @@ function formatBytes(bytes?: number): string {
 
 function isImageFile(file: Pick<File, "name" | "type">): boolean {
   return file.type.startsWith("image/") || /\.(png|jpe?g|gif|webp|svg|bmp)$/i.test(file.name);
+}
+
+const clipboardImageExtensions = new Map([
+  ["image/png", "png"], ["image/jpeg", "jpg"], ["image/webp", "webp"], ["image/gif", "gif"],
+]);
+
+function clipboardImages(clipboard: DataTransfer, name: string): File[] {
+  const prepare = (entries: Array<{ file: File | null; type: string }>) => entries.flatMap(({ file, type }) => {
+    const extension = clipboardImageExtensions.get(type);
+    return file && file.size > 0 && extension
+      ? [new File([file], `${name}-${uuid()}.${extension}`, { type })]
+      : [];
+  });
+  const items = Array.from(clipboard.items).filter(item => item.kind === "file" && clipboardImageExtensions.has(item.type));
+  const images = prepare(items.map(item => ({ file: item.getAsFile(), type: item.type })));
+  return images.length ? images : prepare(Array.from(clipboard.files, file => ({ file, type: file.type })));
 }
 
 function isImagePreview(preview: { title: string; renderUrl: string; kind?: "image" | "document"; mimeType?: string }): boolean {
@@ -650,22 +714,6 @@ function escapeRegExpLiteral(text: string): string {
   return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-function citationMarkerIds(citation: CitationSource): string[] {
-  const ids = new Set<string>();
-  const id = String(citation.id || "").trim();
-  if (id) {
-    ids.add(id);
-    const stableIdMatch = id.match(/^(cite_\d+)(?:[_.:-].*)?$/);
-    if (stableIdMatch) {
-      ids.add(stableIdMatch[1]);
-    }
-  }
-  if (citation.index) {
-    ids.add(`cite_${citation.index}`);
-  }
-  return [...ids].filter(Boolean);
-}
-
 function stripTrailingCitationMarkers(text: string): string {
   return text.replace(/(?:\s*\[\^?[A-Za-z0-9_.:-]+\]\s*)+$/g, "").trimEnd();
 }
@@ -685,26 +733,6 @@ function sentenceRangeBeforeMarker(content: string, markerIndex: number): { star
   return end - start >= 2 ? { start, end } : null;
 }
 
-function collectAnswerHighlights(content: string, citation: CitationSource): string[] {
-  const highlights = [...(citation.answer_highlights || [])];
-  if (citation.answer_highlight) {
-    highlights.push(citation.answer_highlight);
-  }
-  const markerRe = new RegExp(`\\[\\^?${escapeRegExpLiteral(citation.id)}\\]`, "g");
-  let match: RegExpExecArray | null;
-  while ((match = markerRe.exec(content)) !== null) {
-    const before = content.slice(0, match.index).trimEnd();
-    const boundaryMatches = [...before.matchAll(/[。！？.!?\n]/g)].filter((item) => (item.index ?? 0) + item[0].length < before.length);
-    const lastBoundary = boundaryMatches.length ? (boundaryMatches[boundaryMatches.length - 1].index ?? -1) + 1 : -1;
-    const start = lastBoundary >= 0 ? lastBoundary : Math.max(0, before.length - 180);
-    const highlight = before.slice(start).replace(/\s+/g, " ").trim();
-    if (highlight) {
-      highlights.push(highlight);
-    }
-  }
-  return [...new Set(highlights)].filter((item) => item.length >= 6);
-}
-
 function collectAnswerHighlightsPrecise(content: string, citation: CitationSource): string[] {
   const highlights = [...(citation.answer_highlights || [])];
   if (citation.answer_highlight) {
@@ -722,62 +750,16 @@ function collectAnswerHighlightsPrecise(content: string, citation: CitationSourc
   return [...new Set(highlights)].filter((item) => item.length >= 6);
 }
 
-function collectAnswerHighlightRanges(content: string, citations: CitationSource[]): Array<{ start: number; end: number }> {
-  const ranges: Array<{ start: number; end: number }> = [];
-  for (const citation of citations) {
-    const markerRe = new RegExp(`\\[\\^?${escapeRegExpLiteral(citation.id)}\\]`, "g");
-    let match: RegExpExecArray | null;
-    while ((match = markerRe.exec(content)) !== null) {
-      const range = sentenceRangeBeforeMarker(content, match.index);
-      if (range) {
-        ranges.push(range);
-      }
-    }
-  }
-  ranges.sort((a, b) => (a.start === b.start ? a.end - b.end : a.start - b.start));
-  const merged: Array<{ start: number; end: number }> = [];
-  for (const range of ranges) {
-    const previous = merged[merged.length - 1];
-    if (previous && range.start <= previous.end) {
-      previous.end = Math.max(previous.end, range.end);
-    } else {
-      merged.push({ ...range });
-    }
-  }
-  return merged;
-}
-
-function markAnswerHighlightRanges(content: string, citations: CitationSource[]): string {
-  const ranges = collectAnswerHighlightRanges(content, citations);
-  if (!ranges.length) {
-    return content;
-  }
-  let marked = content;
-  for (let index = ranges.length - 1; index >= 0; index -= 1) {
-    const range = ranges[index];
-    marked = `${marked.slice(0, range.start)}@@CITATION_HL_START@@${marked.slice(range.start, range.end)}@@CITATION_HL_END@@${marked.slice(range.end)}`;
-  }
-  return marked;
-}
-
-function renderMessageMarkdown(content: string, citations: CitationSource[]): string {
-  const normalized = normalizeMarkdownForRender(content);
-  let html = renderMarkdownToHtml(markAnswerHighlightRanges(normalized, citations));
-  html = html
-    .replace(/@@CITATION_HL_START@@/g, `<span class="answer-citation-highlight used">`)
-    .replace(/@@CITATION_HL_END@@/g, "</span>");
-  for (const citation of citations) {
-    const label = citation.index || citations.indexOf(citation) + 1;
-    const markerIds = citationMarkerIds(citation);
-    const isUsed = citation.used || markerIds.some((markerId) => new RegExp(`\\[\\^?${escapeRegExpLiteral(markerId)}\\]`).test(normalized));
-    const replacement = `<a class="citation-ref ${isUsed ? "used" : ""}" href="#citation-${escapeHtmlLiteral(citation.id)}">[${label}]</a>`;
-    for (const markerId of markerIds) {
-      for (const marker of [escapeHtmlLiteral(`[^${markerId}]`), escapeHtmlLiteral(`[${markerId}]`)]) {
-        html = html.replace(new RegExp(escapeRegExpLiteral(marker), "g"), replacement);
-      }
-    }
-  }
-  return html;
+function renderMessageMarkdown(content: string, view: ReturnType<typeof buildCitationView> | undefined, tr: TranslateFn): string {
+  const html = renderMarkdownToHtml(normalizeMarkdownForRender(content));
+  if (!view) return html;
+  return replaceCitationMarkers(html, (id, raw) => {
+    const reference = view.references.get(id);
+    if (!reference) return raw.startsWith("[^") && /^(?:cite|session|doc|file|web)_/.test(id)
+      ? `<span class="citation-ref unresolved" title="${escapeHtmlLiteral(tr("Source not matched", "来源未匹配"))}">[?]</span>` : raw;
+    const target = escapeHtmlLiteral(reference.target);
+    return `<a class="citation-ref used" href="#${target}" data-citation-target="${target}">[${reference.number}]</a>`;
+  });
 }
 
 function textWithHighlight(text: string, highlight?: string) {
@@ -872,8 +854,9 @@ function citationTypeLabel(type: string, tr: TranslateFn): string {
   return labels[type] || tr("Source", "来源");
 }
 
-function CitationList({ citations, content, tr, userId = "", baseUrl = "", citationStatus }: { citations: CitationSource[]; content: string; tr: TranslateFn; userId?: string; baseUrl?: string; citationStatus?: CitationStatus }) {
-  if (!citations.length) {
+export function CitationList({ citations, content, scope, tr, userId = "", baseUrl = "", citationStatus }: { citations: CitationSource[]; content: string; scope: string; tr: TranslateFn; userId?: string; baseUrl?: string; citationStatus?: CitationStatus }) {
+  const { groups } = buildCitationView(content, citations, scope);
+  if (!groups.length) {
     return citationStatus ? (
       <section className="citation-list">
         <div className="citation-list-title">{tr("Source references", "引用溯源")}</div>
@@ -881,38 +864,42 @@ function CitationList({ citations, content, tr, userId = "", baseUrl = "", citat
       </section>
     ) : null;
   }
-  const visible = citations.filter((citation) => citation.used || citation.source_highlight || citation.content || citationOpenUrl(citation, userId, baseUrl) || citation.doc_id || citationMetadataText(citation, "doc_id", "kn_doc_id", "doc_name", "filename", "source_path"));
-  if (!visible.length) {
-    return null;
-  }
   return (
     <div className="citation-list">
       <div className="citation-list-title">{tr("Source references", "引用溯源")}</div>
-      {visible.map((citation, index) => {
-        const label = citation.index || index + 1;
+      {groups.map(({ number: label, references }) => {
+        const citation = references[0].citation;
         const title = citationDisplayTitle(citation);
-        const sourceText = citation.content || citation.source_highlight || "";
-        const highlight = citation.source_highlight || citation.content || "";
-        const answerHighlights = collectAnswerHighlightsPrecise(content, citation);
-        const openUrl = appendTextFragment(citationOpenUrl(citation, userId, baseUrl), highlight);
+        const openUrl = appendTextFragment(citationOpenUrl(citation, userId, baseUrl),
+          citation.type === "webpage" ? citationExcerpt(citation) : undefined);
         const downloadUrl = citationDownloadUrl(citation, userId, baseUrl);
         const renderUrl = citationRenderUrl(citation, userId, baseUrl);
         return (
-          <details key={citation.id} id={`citation-${citation.id}`} className={`citation-card ${citation.used ? "used" : ""}`}>
+          <details key={references[0].target} className="citation-card used">
             <summary>
               <span>[{label}]</span>
               <strong>{title}</strong>
               {citation.type && <em>{citationTypeLabel(citation.type, tr)}</em>}
             </summary>
-            {answerHighlights.length > 0 && (
-              <div className="citation-answer">
-                <span>{tr("Answer span", "回复片段")}</span>
-                {answerHighlights.map((highlight) => (
-                  <p key={highlight}>{highlight}</p>
-                ))}
-              </div>
-            )}
-            {sourceText && <blockquote>{textWithHighlight(sourceText, highlight)}</blockquote>}
+            {references.map(({ citation: source, target }) => {
+              const answerHighlights = collectAnswerHighlightsPrecise(content, source);
+              const excerpt = citationExcerpt(source);
+              const line = source.metadata?.start_line;
+              return <div className="citation-passage" key={target} id={target} tabIndex={-1}>
+                {answerHighlights.length > 0 && (
+                  <div className="citation-answer">
+                    <span>{tr("Answer span", "回复片段")}</span>
+                    {answerHighlights.map(highlight => <p key={highlight}>{highlight}</p>)}
+                  </div>
+                )}
+                {excerpt && <blockquote>
+                  <small>{typeof line === "number" && line > 0
+                    ? tr(`Source excerpt from line ${line}`, `原文片段 · 第 ${line} 行起`)
+                    : tr("Source excerpt", "原文片段")}</small>
+                  {textWithHighlight(excerpt, source.source_highlight)}
+                </blockquote>}
+              </div>;
+            })}
             <div className="citation-actions">
               {openUrl && (
                 <a href={openUrl} target="_blank" rel="noreferrer">
@@ -1115,13 +1102,13 @@ function SendIcon(): JSX.Element {
 }
 
 function StopIcon(): JSX.Element {
-  return <span className="send-stop-icon" aria-hidden="true" />;
+  return <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2" /></svg>;
 }
 
 function PaperclipIcon(): JSX.Element {
   return (
     <svg viewBox="0 0 24 24" aria-hidden="true">
-      <path d="M21 11.5L12.2 20.3A6 6 0 0 1 3.7 11.8L13 2.5A4 4 0 0 1 18.7 8.2L8.8 18.1A2 2 0 0 1 6 15.3L14.4 6.9" />
+      <path d="m19 11.5-7.1 7.1a4.5 4.5 0 0 1-6.4-6.4l7-7a3 3 0 0 1 4.2 4.2l-7 7a1.5 1.5 0 0 1-2.1-2.1l6-6" />
     </svg>
   );
 }
@@ -1139,10 +1126,8 @@ function ImageIcon(): JSX.Element {
 function MicIcon(): JSX.Element {
   return (
     <svg viewBox="0 0 24 24" aria-hidden="true">
-      <path d="M12 14A4 4 0 0 0 16 10V6A4 4 0 0 0 8 6V10A4 4 0 0 0 12 14Z" />
-      <path d="M5 10A7 7 0 0 0 19 10" />
-      <path d="M12 17V21" />
-      <path d="M9 21H15" />
+      <rect x="9" y="4" width="6" height="10" rx="3" />
+      <path d="M6 11a6 6 0 0 0 12 0m-6 6v3m-3 0h6" />
     </svg>
   );
 }
@@ -1150,20 +1135,45 @@ function MicIcon(): JSX.Element {
 function PhoneIcon(): JSX.Element {
   return (
     <svg viewBox="0 0 24 24" aria-hidden="true">
-      <path d="M6 5L9 4L12 9L10 11C11.2 13.4 12.6 14.8 15 16L17 14L22 17L21 20C20.5 21.2 19.4 22 18 22C9.2 21 3 14.8 2 6C2 4.6 2.8 3.5 4 3L6 5Z" />
+      <path d="M13.7 15.3a12 12 0 0 1-5-5l1.7-1.7a1 1 0 0 0 .2-1.1L9.1 4.6A1 1 0 0 0 8.2 4H5.5A1.5 1.5 0 0 0 4 5.6 16 16 0 0 0 18.4 20a1.5 1.5 0 0 0 1.6-1.5v-2.7a1 1 0 0 0-.6-.9l-2.9-1.5a1 1 0 0 0-1.1.2l-1.7 1.7Z" />
     </svg>
   );
 }
 
+const EMPTY_MESSAGES: UiMessage[] = [];
+const EMPTY_ATTACHMENTS: ComposerAttachment[] = [];
+const EMPTY_CITATIONS: CitationSource[] = [];
+const EMPTY_FOLLOWUPS: FollowupQuestion[] = [];
+const DEFAULT_CHAT_AGENT = "loop_agent";
+
+function agentPreferenceKey(userId: string, session: string): string {
+  return `tasi:chat-agent:${JSON.stringify([userId, session])}`;
+}
+
+function useSessionValue<T>(session: string, initial: T) {
+  const [values, setValues] = useState(() => new Map<string, T>());
+  const setForSession = useCallback((id: string, update: SetStateAction<T>) => {
+    setValues(previous => {
+      const current = previous.get(id) ?? initial;
+      const next = typeof update === "function" ? (update as (value: T) => T)(current) : update;
+      if (Object.is(current, next)) return previous;
+      const changed = new Map(previous);
+      if (Object.is(initial, next)) changed.delete(id);
+      else changed.set(id, next);
+      return changed;
+    });
+  }, [initial]);
+  const setValue = useCallback((update: SetStateAction<T>) => setForSession(session, update), [session, setForSession]);
+  return [values.get(session) ?? initial, setValue, setForSession] as const;
+}
+
 export default function ChatPage({ api, userId, active = true, openedSession, openAgent, projects, tr }: ChatPageProps): JSX.Element {
   const [generatedFilesPanel, setGeneratedFilesPanel] = useState<{ scope: string; file?: GeneratedFile }>();
-  const [agents, setAgents] = useState<string[]>([]);
+  const [attachmentPreview, setAttachmentPreview] = useState<{ scope: string; file: PreviewFile }>();
   const [agentConfigs, setAgentConfigs] = useState<Record<string, Record<string, unknown>>>({});
-  const [selectedAgent, setSelectedAgent] = useState(() => readStoredChatAgent() || "loop_agent");
   const [availability, setAvailability] = useState<ChatAvailability>();
   const [agentsLoaded, setAgentsLoaded] = useState(false);
-  const [sendRestriction, setSendRestriction] = useState<ToolRestriction>();
-  const [chatLanguage, setChatLanguage] = useState<"Chinese" | "English" | "Cantonese" | "Auto">("Chinese");
+  const [chatLanguage, setChatLanguage] = useState<"Chinese" | "English" | "Cantonese" | "Auto">("Auto");
   const [ragTopK, setRagTopK] = useState(3);
   const [ragRetrievalType, setRagRetrievalType] = useState("rt_hybrid");
   const [ragRetrievalThreshold, setRagRetrievalThreshold] = useState(0.1);
@@ -1194,30 +1204,51 @@ export default function ChatPage({ api, userId, active = true, openedSession, op
   }, [active, api, projectSaving, selectedSession, userId]);
 
   const [records, setRecords] = useState<HistoryRecord[]>([]);
-  const [optimisticMessages, setOptimisticMessages] = useState<UiMessage[]>([]);
-  const [prompt, setPrompt] = useState("");
+  const [optimisticMessages, setOptimisticMessages] = useSessionValue(selectedSession, EMPTY_MESSAGES);
+  const [prompt, setPrompt] = useSessionValue(selectedSession, "");
+  const [pendingAttachments, setPendingAttachments] = useSessionValue(selectedSession, EMPTY_ATTACHMENTS);
+  const hasPendingAttachments = pendingAttachments.length > 0;
+  const preferenceKey = agentPreferenceKey(userId, selectedSession);
+  const storedAgent = useMemo(() => {
+    try { return window.sessionStorage.getItem(preferenceKey) || DEFAULT_CHAT_AGENT; }
+    catch { return DEFAULT_CHAT_AGENT; }
+  }, [preferenceKey]);
+  const [chosenAgent, , setAgentForSession] = useSessionValue<string | undefined>(preferenceKey, undefined);
+  const saveAgentSelection = useCallback((session: string, agent: string) => {
+    const key = agentPreferenceKey(userId, session);
+    setAgentForSession(key, agent);
+    try { window.sessionStorage.setItem(key, agent); } catch { /* Selection is still kept for this page. */ }
+  }, [setAgentForSession, userId]);
+  const preferredAgent = chosenAgent ?? storedAgent;
+  const hasPreferredAgent = Object.prototype.hasOwnProperty.call(agentConfigs, preferredAgent);
+  const sessionAgent = !agentsLoaded || preferredAgent === AUTO_AGENT || hasPreferredAgent ? preferredAgent
+    : Object.prototype.hasOwnProperty.call(agentConfigs, DEFAULT_CHAT_AGENT) ? DEFAULT_CHAT_AGENT : AUTO_AGENT;
+  const { agent: selectedAgent, text: promptText, end: mentionEnd } = readAgentMention(prompt, sessionAgent);
+  const [sendRestriction, setSendRestriction] = useSessionValue<ToolRestriction | undefined>(selectedSession, undefined);
 
   const [voiceResponse, setVoiceResponse] = useState(false);
-  const [streamingReply, setStreamingReply] = useState(emptyReply);
+  const [streamingReply, setStreamingReply] = useSessionValue(selectedSession, emptyReply);
   const { content: streamingAssistant, reasoning: streamingReasoning, events: streamingToolEvents } = streamingReply;
-  const [streamingCitations, setStreamingCitations] = useState<CitationSource[]>([]);
-  const [streamingCitationStatus, setStreamingCitationStatus] = useState<CitationStatus>();
-  const [streamingFollowupQuestions, setStreamingFollowupQuestions] = useState<FollowupQuestion[]>([]);
+  const [streamingCitations, setStreamingCitations] = useSessionValue(selectedSession, EMPTY_CITATIONS);
+  const [streamingCitationStatus, setStreamingCitationStatus] = useSessionValue<CitationStatus | undefined>(selectedSession, undefined);
+  const [streamingFollowupQuestions, setStreamingFollowupQuestions] = useSessionValue(selectedSession, EMPTY_FOLLOWUPS);
 
-  const [isSending, setIsSending] = useState(false);
-  const [backgroundBusy, setBackgroundBusy] = useState(false);
-  const [isStopping, setIsStopping] = useState(false);
+  const [isSending, setIsSending] = useSessionValue(selectedSession, false);
+  const [recoveredRun, setRecoveredRun] = useSessionValue<RecoveredRun | undefined>(selectedSession, undefined);
+  const [backgroundBusy, setBackgroundBusy] = useSessionValue(selectedSession, false);
+  const [isStopping, setIsStopping] = useSessionValue(selectedSession, false);
+  const [isAddingFollowup, setIsAddingFollowup] = useSessionValue(selectedSession, false);
   const [isAudioPlaying, setIsAudioPlaying] = useState(false);
-  const [isUploadingAttachment, setIsUploadingAttachment] = useState(false);
+  const [isUploadingAttachment, setIsUploadingAttachment] = useSessionValue(selectedSession, false);
   const [historyLoading, setHistoryLoading] = useState(true);
-  const [error, setError] = useState("");
-  const [, setNotice] = useState("");
+  const [error, setError] = useSessionValue(selectedSession, "");
+  const [, setNotice] = useSessionValue(selectedSession, "");
   const [copiedMessageId, setCopiedMessageId] = useState("");
   const [exportingMessageId, setExportingMessageId] = useState("");
   const [isRecording, setIsRecording] = useState(false);
   const recorderRef = useRef<MicCaptureContext | null>(null);
-  const [voiceBlob, setVoiceBlob] = useState<Blob | null>(null);
-  const [voiceReadySeconds, setVoiceReadySeconds] = useState(0);
+  const [voiceBlob, setVoiceBlob] = useSessionValue<Blob | null>(selectedSession, null);
+  const [voiceReadySeconds, setVoiceReadySeconds] = useSessionValue(selectedSession, 0);
 
   const [callActive, setCallActive] = useState(false);
   const [callConnecting, setCallConnecting] = useState(false);
@@ -1227,9 +1258,11 @@ export default function ChatPage({ api, userId, active = true, openedSession, op
   const [useEmotion, setUseEmotion] = useState(false);
 
   const wsRef = useRef<WebSocket | null>(null);
+  const callAgentRef = useRef(AUTO_AGENT);
   const realtimeMicRef = useRef<RealtimeMicContext | null>(null);
   const playerRef = useRef<PcmPlayer>(new PcmPlayer());
-  const activeChatAbortRef = useRef<AbortController | null>(null);
+  const sessionRequests = useRef(new Map<string, { controller: AbortController; previousUserMessages: number }>());
+  const followupRequests = useRef(new Map<string, { draft: string; id: string; sending: boolean }>());
   const activeAudioRef = useRef<HTMLAudioElement | null>(null);
   const activeAudioUrlRef = useRef("");
   const audioPlayingTimerRef = useRef<number | null>(null);
@@ -1238,10 +1271,8 @@ export default function ChatPage({ api, userId, active = true, openedSession, op
   const historyLoadSeqRef = useRef(0);
   const selectedSessionRef = useRef(selectedSession);
   const openedSessionIdRef = useRef("");
-  const historyAgentNameRef = useRef("");
-  const explicitAgentRef = useRef("");
+  const handledAgentOpenRef = useRef<number>();
   const agentLoadSeqRef = useRef(0);
-  const pendingHistoryAgentSessionRef = useRef("");
   const agentConfigsRef = useRef<Record<string, Record<string, unknown>>>({});
   const documentInputRef = useRef<HTMLInputElement | null>(null);
   const imageInputRef = useRef<HTMLInputElement | null>(null);
@@ -1253,11 +1284,29 @@ export default function ChatPage({ api, userId, active = true, openedSession, op
   const biAssistantMsgIdRef = useRef<string | null>(null);
 
   const historyMessages = useMemo(() => toUiMessages(records), [records]);
-  const visibleMessages = useMemo(
-    () => (callActive ? [...historyMessages, ...biMessages] : [...historyMessages, ...optimisticMessages]),
-    [biMessages, callActive, historyMessages, optimisticMessages],
-  );
+  const replay = isSending ? undefined : recoveredRun;
+  const replayCreated = replay?.created;
+  const replayStart = replay?.historyStartedAt;
+  const replayHistory = useMemo(() => {
+    if (replayCreated === undefined) return undefined;
+    const index = recoveredHistoryIndex(records, replayStart, replayCreated);
+    return { previous: toUiMessages(records.slice(0, index)), current: toUiMessages(records.slice(index)) };
+  }, [records, replayCreated, replayStart]);
+  const visibleMessages = useMemo(() => {
+    if (callActive) return [...historyMessages, ...biMessages];
+    if (replay && replayHistory) {
+      return [...replayHistory.previous, ...mergeRecoveredTurns(replayHistory.current, replay)];
+    }
+    const pending = sessionRequests.current.get(selectedSession);
+    const savedUsers = historyMessages.filter(message => message.role === "user");
+    const saved = pending && savedUsers.length > pending.previousUserMessages ? savedUsers.at(-1) : undefined;
+    return [...historyMessages, ...optimisticMessages.filter(message =>
+      !saved || message.role !== "user" || message.content !== saved.content)];
+  }, [biMessages, callActive, historyMessages, isSending, optimisticMessages, selectedSession, replay, replayHistory]);
   const runBusy = isSending || backgroundBusy || isAudioPlaying || isStopping;
+  const canAppendToRun = isSending || backgroundBusy;
+  const requestAgent = canAppendToRun && !mentionEnd ? AUTO_AGENT : selectedAgent;
+  const attachmentUnavailable = runBusy || callActive || isRecording;
 
   useEffect(() => {
     try { window.sessionStorage.setItem(`tasi:chat-session:${userId}`, selectedSession); } catch { /* Storage may be unavailable. */ }
@@ -1267,22 +1316,35 @@ export default function ChatPage({ api, userId, active = true, openedSession, op
     setGeneratedFilesPanel(undefined);
   }, [active, selectedSession, userId]);
 
-  useEffect(() => () => {
-    activeChatAbortRef.current?.abort();
-    activeChatAbortRef.current = null;
-    setIsSending(false); setIsStopping(false); setBackgroundBusy(false);
-  }, [selectedSession, userId]);
+  useEffect(() => {
+    const requests = sessionRequests.current;
+    const followups = followupRequests.current;
+    return () => {
+      for (const { controller } of requests.values()) controller.abort();
+      requests.clear();
+      followups.clear();
+    };
+  }, [userId]);
   const showWaitingIndicator = isSending && !streamingAssistant.trim() && !streamingReasoning.trim() && streamingToolEvents.length === 0;
   const hasStreamingAssistantBubble =
     isSending || Boolean(streamingAssistant.trim()) || Boolean(streamingReasoning.trim()) || streamingToolEvents.length > 0;
   const selectedAgentConfig = agentConfigs[selectedAgent] || {};
   const selectedAgentClass = String(selectedAgentConfig.agent_class || "");
   const isLiveAgent = selectedAgentClass === "LiveAgent";
+  const previousAgent = useMemo(() => historyAgentName(records), [records]);
+  const showLiveAgent = isLiveAgent ||
+    agentClassOf(agentConfigs[resolveHistoryAgent(previousAgent, agentConfigs)]) === "LiveAgent";
   const restricted = availability && availability.tool_status !== "ready";
-  const blocked = chatRestriction(availability, selectedAgent);
-  const qaAgent = useMemo(() => preferredQaAgent(availability, agentConfigs, selectedAgent,
-    restricted ? readStoredChatAgent() : ""), [availability, agentConfigs, restricted, selectedAgent]);
-  const sendingDisabled = !agentsLoaded || !!blocked || (!!restricted && historyLoading);
+  const blocked = chatRestriction(availability, requestAgent);
+  const qaAgent = useMemo(() => preferredQaAgent(availability, agentConfigs, previousAgent),
+    [availability, agentConfigs, previousAgent]);
+  const agentOptions = useMemo(() => Object.keys(agentConfigs).sort()
+    .map(name => ({ name, description: String(agentConfigs[name].description || "") })), [agentConfigs]);
+  const invalidMention = selectedAgent !== AUTO_AGENT && agentsLoaded
+    && !Object.prototype.hasOwnProperty.call(agentConfigs, selectedAgent);
+  const agentPickerValue = callActive || callConnecting ? callAgentRef.current : invalidMention ? sessionAgent : selectedAgent;
+  const sendingDisabled = !!blocked || (!!restricted && historyLoading)
+    || (requestAgent !== AUTO_AGENT && !agentsLoaded) || invalidMention;
   const restriction = blocked || sendRestriction;
   const restrictionHint = restriction && toolRestrictionMessage(restriction, tr, qaAgent !== selectedAgent ? qaAgent : undefined);
   const conversationTrace = useMemo(() => [
@@ -1302,39 +1364,19 @@ export default function ChatPage({ api, userId, active = true, openedSession, op
     [isRagAgent, ragRetrievalThreshold, ragRetrievalType, ragTopK],
   );
 
-  const startBlankSession = useCallback((sessionListMode: "append" | "replace" = "append", sessionId = createSessionUuid(), keepText = false): string => {
+  const startBlankSession = useCallback((sessionListMode: "append" | "replace" = "append", sessionId = createSessionUuid(), agent?: string): string => {
     historyLoadSeqRef.current += 1;
     openedSessionIdRef.current = "";
-    historyAgentNameRef.current = "";
-    explicitAgentRef.current = "";
-    setSendRestriction(undefined);
-    pendingHistoryAgentSessionRef.current = "";
     selectedSessionRef.current = sessionId;
     setExtraSessions((prev) => (sessionListMode === "replace" ? [sessionId] : prev.includes(sessionId) ? prev : [...prev, sessionId]));
     setSelectedSession(sessionId);
     setRecords([]);
     setHistoryLoading(false);
-    setOptimisticMessages([]);
     setBiMessages([]);
-    setStreamingReply(emptyReply);
-    if (!keepText) setPrompt("");
+    if (agent) saveAgentSelection(sessionId, agent);
     setCallPrompt("");
-    setError("");
-    setNotice("");
-    setVoiceBlob(null);
-    setVoiceReadySeconds(0);
     return sessionId;
-  }, []);
-
-  const restoreHistoryAgent = useCallback((historyRecords: HistoryRecord[]) => {
-    const name = historyAgentName(historyRecords);
-    if (!name) return;
-    historyAgentNameRef.current = name;
-    const resolved = resolveHistoryAgent(name, agentConfigsRef.current);
-    setSelectedAgent(resolved);
-    setAgents((previous) => previous.includes(resolved) ? previous : [...previous, resolved]);
-    storeChatAgent(resolved);
-  }, []);
+  }, [saveAgentSelection]);
 
   const refreshAgents = useCallback(async () => {
     const seq = ++agentLoadSeqRef.current;
@@ -1345,36 +1387,17 @@ export default function ChatPage({ api, userId, active = true, openedSession, op
         throw new Error(result.result_message || "Failed to load agents");
       }
       const visibleAgents = Object.fromEntries(
-        Object.entries(result.agents || {}).filter(([, config]) => !isHiddenChatAgent(config)),
+        Object.entries(result.agents || {}).filter(([name, config]) => name.toLowerCase() !== AUTO_AGENT && !isHiddenChatAgent(config)),
       );
-      const names = Object.keys(visibleAgents).sort();
-      const fallback = names.length ? names : ["loop_agent"];
       agentConfigsRef.current = visibleAgents;
       setAgentConfigs(visibleAgents);
       setAvailability(result.chat_availability);
       setAgentsLoaded(true);
-      setAgents(fallback);
-      const historyName = historyAgentNameRef.current && resolveHistoryAgent(historyAgentNameRef.current, visibleAgents);
-      if (result.chat_availability && result.chat_availability.tool_status !== "ready") {
-        // Do not replace an explicit selection or a draft when availability changes during polling.
-        if (historyName && !explicitAgentRef.current) setSelectedAgent(historyName);
-      } else {
-        setSelectedAgent((prev) => chooseChatAgent(fallback, visibleAgents, historyName || prev));
-      }
     } catch {
       if (seq !== agentLoadSeqRef.current || userId !== activeUserIdRef.current) return;
       const hasAgents = Object.keys(agentConfigsRef.current).length > 0;
       if (hasAgents) return;
       setAgentsLoaded(true);
-      if (historyAgentNameRef.current) {
-        const name = resolveHistoryAgent(historyAgentNameRef.current, agentConfigsRef.current);
-        setAgents((previous) => previous.includes(name) ? previous : [...previous, name]);
-        setSelectedAgent(name);
-      } else {
-        setAgentConfigs({});
-        setAgents(["loop_agent"]);
-        setSelectedAgent((prev) => chooseChatAgent(["loop_agent"], {}, prev));
-      }
     }
   }, [api, userId]);
 
@@ -1423,10 +1446,6 @@ export default function ChatPage({ api, userId, active = true, openedSession, op
       const nextRecords = result.records || [];
       const shouldUseFallback = shouldUseAssistantFallback(nextRecords, fallbackRecords);
       setRecords(shouldUseFallback ? fallbackRecords : nextRecords.length > 0 || fallbackRecords.length === 0 ? nextRecords : fallbackRecords);
-      if (pendingHistoryAgentSessionRef.current === sessionId) {
-        restoreHistoryAgent(historyAgentName(nextRecords) ? nextRecords : fallbackRecords);
-        pendingHistoryAgentSessionRef.current = "";
-      }
       return true;
     } catch {
       if (historyLoadSeqRef.current !== loadSeq) {
@@ -1437,17 +1456,13 @@ export default function ChatPage({ api, userId, active = true, openedSession, op
       }
       // An automatic refresh must not erase messages that are already visible.
       if (fallbackRecords.length) setRecords(fallbackRecords);
-      if (pendingHistoryAgentSessionRef.current === sessionId) {
-        restoreHistoryAgent(fallbackRecords);
-        pendingHistoryAgentSessionRef.current = "";
-      }
       return false;
     } finally {
       if (historyLoadSeqRef.current === loadSeq && selectedSessionRef.current === sessionId) {
         setHistoryLoading(false);
       }
     }
-  }, [api, restoreHistoryAgent, userId]);
+  }, [api, userId]);
 
   const refreshHistory = useCallback(() => loadHistoryForSession(selectedSession), [loadHistoryForSession, selectedSession]);
 
@@ -1532,6 +1547,7 @@ export default function ChatPage({ api, userId, active = true, openedSession, op
     setAgentsLoaded(false);
     setAvailability(undefined);
     agentConfigsRef.current = {};
+    setAgentConfigs({});
     startBlankSession("replace");
   }, [startBlankSession, userId]);
 
@@ -1564,44 +1580,14 @@ export default function ChatPage({ api, userId, active = true, openedSession, op
       return;
     }
     const snapshotRecords = openedSession?.records || [];
-    setError("");
-    explicitAgentRef.current = "";
-    setSendRestriction(undefined);
     openedSessionIdRef.current = sessionId;
-    pendingHistoryAgentSessionRef.current = sessionId;
-    historyAgentNameRef.current = "";
-    restoreHistoryAgent(snapshotRecords);
     selectedSessionRef.current = sessionId;
     setExtraSessions((prev) => (prev.includes(sessionId) ? prev : [...prev, sessionId]));
     setSelectedSession(sessionId);
     setRecords(snapshotRecords);
-    setOptimisticMessages([]);
     setBiMessages([]);
-    setStreamingReply(emptyReply);
-    setStreamingCitations([]);
-    setStreamingCitationStatus(undefined);
-    setStreamingFollowupQuestions([]);
     void loadHistoryForSession(sessionId, snapshotRecords);
-  }, [loadHistoryForSession, openedSession, restoreHistoryAgent, startBlankSession]);
-
-  const appendHistory = useCallback(
-    async (type: string, text: string, extra?: Record<string, unknown>) => {
-      const content = String(text || "").trim();
-      if (!content) {
-        return;
-      }
-      await api.appendHistory({
-        userId,
-        type,
-        text: content,
-        sessionId: selectedSession,
-        agentName: selectedAgent,
-        source: "webui_chat",
-        extra,
-      });
-    },
-    [api, selectedAgent, selectedSession, userId],
-  );
+  }, [loadHistoryForSession, openedSession, startBlankSession]);
 
   const stopOneShotRecorder = useCallback(async (): Promise<Blob | null> => {
     const ctx = recorderRef.current;
@@ -1629,89 +1615,51 @@ export default function ChatPage({ api, userId, active = true, openedSession, op
     setVoiceReadySeconds(seconds);
     setIsRecording(false);
     return wav;
-  }, []);
+  }, [setVoiceBlob, setVoiceReadySeconds]);
 
   const openDocumentPicker = useCallback(() => {
-    if (isSending || isUploadingAttachment || callActive) {
+    if (attachmentUnavailable) {
       return;
     }
     if (documentInputRef.current) {
       documentInputRef.current.value = "";
       documentInputRef.current.click();
     }
-  }, [callActive, isSending, isUploadingAttachment]);
+  }, [attachmentUnavailable]);
 
   const openImagePicker = useCallback(() => {
-    if (isSending || isUploadingAttachment || callActive) {
+    if (attachmentUnavailable) {
       return;
     }
     if (imageInputRef.current) {
       imageInputRef.current.value = "";
       imageInputRef.current.click();
     }
-  }, [callActive, isSending, isUploadingAttachment]);
+  }, [attachmentUnavailable]);
 
-  const uploadChatAttachments = useCallback(
-    async (files: File[]) => {
-      if (!files.length || isUploadingAttachment) {
-        return;
-      }
+  const addDraftAttachments = (files: File[]): void => {
+    if (!files.length || attachmentUnavailable) return;
+    if (pendingAttachments.length + files.length > 64) {
+      setError(tr("You can send up to 64 attachments at a time.", "一次最多发送 64 个附件。"));
+      return;
+    }
+    setError("");
+    const additions: ComposerAttachment[] = files.map(file => ({
+      id: uuid(), file, kind: isImageFile(file) ? "image" : "document",
+    }));
+    setPendingAttachments(previous => [...previous, ...additions]);
+  };
 
-      setError("");
-      setNotice("");
-      setIsUploadingAttachment(true);
-
-      try {
-        const result = await api.uploadDocs(userId, files);
-        if (!isApiSuccess(result)) {
-          throw new Error(result.result_message || "Upload failed");
-        }
-
-        const docIds = result.doc_ids || [];
-        if (docIds.length !== files.length) {
-          throw new Error(tr("Upload response did not match selected files.", "上传返回的文件数量与选择文件不一致。"));
-        }
-
-        const attachments: ChatAttachment[] = files.map((file, index) => {
-          const docId = docIds[index];
-          return {
-            doc_id: docId,
-            filename: file.name,
-            kind: isImageFile(file) ? "image" : "document",
-            size_bytes: file.size,
-            mime_type: file.type || undefined,
-            render_url: api.fileRenderUrl(userId, { docId }),
-            download_url: api.fileDownloadUrl(userId, { docId }),
-          };
-        });
-
-        const text = `${tr("Uploaded attachments", "已上传附件")}:\n${attachments.map((item) => `- ${item.filename}`).join("\n")}`;
-        const extraAttachments = attachments as unknown as Array<Record<string, unknown>>;
-        const extra = { attachments: extraAttachments };
-        setOptimisticMessages((prev) => [...prev, { id: uuid(), role: "user", content: text, extra }]);
-        await appendHistory("user_text", text, extra);
-        const contextResult = await api.addDocsToSessionContext(userId, selectedSession, docIds, extraAttachments);
-        const failedDocs = (contextResult.docs || []).filter((doc) => doc.status === "failed");
-        if (failedDocs.length > 0) {
-          setNotice(
-            `${tr("Uploaded, but some files were not parsed into session context:", "已上传，但部分文件未能解析到会话上下文：")} ${failedDocs
-              .map((doc) => doc.filename || doc.doc_id || "document")
-              .join(", ")}`,
-          );
-        } else {
-          setNotice(tr("Attachment uploaded and added to this session context.", "附件已上传并加入当前会话上下文。"));
-        }
-        await refreshSessions();
-        await refreshHistory();
-        setOptimisticMessages([]);
-      } catch (e) {
-        setError(chatActionError(e, tr, tr("File upload failed. Please try again.", "文件上传失败，请重试。")));
-      } finally {
-        setIsUploadingAttachment(false);
-      }
-    },
-    [api, appendHistory, isUploadingAttachment, refreshHistory, refreshSessions, selectedSession, tr, userId],
-  );
+  const pasteChatImages = (event: ClipboardEvent<HTMLTextAreaElement>): void => {
+    const images = clipboardImages(event.clipboardData, tr("screenshot", "截图"));
+    if (!images.length) return;
+    if (!event.clipboardData.getData("text/plain")) event.preventDefault();
+    if (attachmentUnavailable) {
+      setError(tr("Wait for the current reply or upload to finish before adding an image.", "请等当前回复或上传完成后再添加图片。"));
+      return;
+    }
+    addDraftAttachments(images);
+  };
 
   const startOneShotRecorder = useCallback(async () => {
     setError("");
@@ -1721,7 +1669,7 @@ export default function ChatPage({ api, userId, active = true, openedSession, op
     }
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
-      if (!voicePressActiveRef.current) {
+      if (!voicePressActiveRef.current || selectedSessionRef.current !== selectedSession) {
         stream.getTracks().forEach((track) => track.stop());
         return;
       }
@@ -1745,7 +1693,7 @@ export default function ChatPage({ api, userId, active = true, openedSession, op
       source.connect(processor);
       processor.connect(context.destination);
 
-      if (!voicePressActiveRef.current) {
+      if (!voicePressActiveRef.current || selectedSessionRef.current !== selectedSession) {
         processor.disconnect();
         source.disconnect();
         stream.getTracks().forEach((track) => track.stop());
@@ -1766,7 +1714,7 @@ export default function ChatPage({ api, userId, active = true, openedSession, op
       voicePressActiveRef.current = false;
       setError(tr("Cannot access the microphone. Check your browser permissions.", "无法使用麦克风，请检查浏览器权限。"));
     }
-  }, [isRecording, isSending, isUploadingAttachment]);
+  }, [isRecording, isSending, isUploadingAttachment, selectedSession, setError, setNotice, setVoiceBlob, setVoiceReadySeconds, tr]);
 
   const clearAudioPlayingTimer = useCallback(() => {
     if (audioPlayingTimerRef.current !== null) {
@@ -1833,17 +1781,42 @@ export default function ChatPage({ api, userId, active = true, openedSession, op
     setError("");
     setNotice("");
     const cancellation = api.cancelActiveRun(userId, selectedSession);
-    activeChatAbortRef.current?.abort();
+    sessionRequests.current.get(selectedSession)?.controller.abort();
     stopActiveAudioPlayback();
     try {
       await Promise.all([cancellation, stopOneShotRecorder()]);
     } catch (err) {
-      if (selectedSessionRef.current === selectedSession) setError(chatActionError(err, tr,
+      setError(chatActionError(err, tr,
         tr("Could not confirm that the task stopped. Check its status.", "未能确认任务是否已停止，请检查任务状态。")));
     } finally {
-      if (selectedSessionRef.current === selectedSession) setIsStopping(false);
+      setIsStopping(false);
     }
-  }, [api, userId, selectedSession, isStopping, runBusy, stopActiveAudioPlayback, stopOneShotRecorder, tr]);
+  }, [api, userId, selectedSession, isStopping, runBusy, setIsStopping, setError, setNotice, stopActiveAudioPlayback, stopOneShotRecorder, tr]);
+
+  const appendToCurrentRun = useCallback(async () => {
+    if (!canAppendToRun || !promptText || sendingDisabled || isStopping || isUploadingAttachment || hasPendingAttachments) return;
+    const previous = followupRequests.current.get(selectedSession);
+    if (previous?.sending) return;
+    const submission = { draft: prompt, id: previous?.draft === prompt ? previous.id : uuid(), sending: true };
+    followupRequests.current.set(selectedSession, submission);
+    setError("");
+    setIsAddingFollowup(true);
+    try {
+      await api.addRunMessage(userId, selectedSession, promptText, requestAgent, submission.id);
+      setPrompt(draft => draft === prompt ? "" : draft);
+      followupRequests.current.delete(selectedSession);
+    } catch (error) {
+      setError(/cannot be changed/.test(String(error))
+        ? tr("Use the active agent for live input. Your draft is saved.", "追加消息由当前智能体处理，草稿已保留。")
+        : /HTTP 409/.test(String(error))
+        ? tr("The task is no longer accepting input. Your draft is ready to send.", "当前任务已结束，草稿已保留。")
+        : chatActionError(error, tr, tr("Could not add the follow-up. Your draft is saved.", "未能追加追问，草稿已保留。")));
+    } finally {
+      submission.sending = false;
+      setIsAddingFollowup(false);
+    }
+  }, [api, canAppendToRun, hasPendingAttachments, isStopping, isUploadingAttachment, prompt, promptText, requestAgent,
+    selectedSession, sendingDisabled, setError, setIsAddingFollowup, setPrompt, tr, userId]);
 
   const selectFollowupQuestion = useCallback((question: string) => {
     const nextPrompt = question.trim();
@@ -1856,40 +1829,79 @@ export default function ChatPage({ api, userId, active = true, openedSession, op
       const length = promptTextareaRef.current?.value.length ?? 0;
       promptTextareaRef.current?.setSelectionRange(length, length);
     }, 0);
-  }, []);
+  }, [setPrompt]);
 
   const sendTextMessage = useCallback(async (queueLiveTask = false) => {
-    const text = prompt.trim();
-    if (!text || runBusy || sendingDisabled) {
+    if ((!promptText && !hasPendingAttachments) || runBusy || sendingDisabled || isRecording ||
+        sessionRequests.current.has(selectedSession)) {
       return;
     }
+    const text = promptText || tr("Please review the attached files.", "请查看我上传的附件。");
 
     setSendRestriction(undefined);
     setError("");
     setNotice("");
     setIsSending(true);
     setStreamingReply(emptyReply);
-    setStreamingCitations([]);
+    setStreamingCitations(EMPTY_CITATIONS);
     setStreamingCitationStatus(undefined);
+    setStreamingFollowupQuestions(EMPTY_FOLLOWUPS);
     stopActiveAudioPlayback();
-    setPrompt("");
+    if (!hasPendingAttachments) setPrompt("");
     const visibleSnapshot = visibleMessages;
     const optimisticUserId = uuid();
     let submissionStarted = false;
-    setOptimisticMessages((prev) => [...prev, { id: optimisticUserId, role: "user", content: text }]);
+    let draftAttachments = pendingAttachments;
+    let turnUserExtra: Record<string, unknown> | undefined;
     const controller = new AbortController();
-    activeChatAbortRef.current = controller;
+    sessionRequests.current.set(selectedSession, {
+      controller, previousUserMessages: historyMessages.filter(message => message.role === "user").length,
+    });
     let reply = emptyReply;
     let assistantCitations: CitationSource[] = [];
     let assistantCitationStatus: CitationStatus | undefined;
     let assistantFollowupQuestions: FollowupQuestion[] = [];
     let audioChunkCount = 0;
+    let turnText = text;
+    let turnAgent = selectedAgent;
+    const earlierTurns = uiMessagesToHistoryRecords(visibleSnapshot, userId, selectedSession, selectedAgent);
+    const turnRecords = (source: string) => streamedTurnRecords({ user_id: userId, session_id: selectedSession,
+      agent_name: turnAgent }, turnText, reply,
+    buildAssistantExtra(assistantCitations, assistantFollowupQuestions, assistantCitationStatus), source, turnUserExtra);
+    const restoreDraft = () => {
+      setOptimisticMessages(previous => previous.filter(message => message.id !== optimisticUserId));
+      setPrompt(current => current || prompt);
+      setPendingAttachments(current => current.length ? current : draftAttachments);
+    };
 
     try {
+      const remaining = draftAttachments.filter(item => !item.docId);
+      if (remaining.length) {
+        setIsUploadingAttachment(true);
+        const uploaded = await api.uploadDocs(userId, remaining.map(item => item.file), "", controller.signal);
+        const docIds = uploaded.doc_ids ?? [];
+        if (!isApiSuccess(uploaded) || docIds.length !== remaining.length || docIds.some(id => !id)) {
+          throw new Error("Could not upload the attachments");
+        }
+        const uploadedIds = new Map(remaining.map((item, index) => [item.id, docIds[index]]));
+        draftAttachments = draftAttachments.map(item => ({ ...item, docId: item.docId || uploadedIds.get(item.id) }));
+        setPendingAttachments(draftAttachments);
+        setIsUploadingAttachment(false);
+      }
       const historyResult = await api.getHistory(userId, selectedSession, 100);
       if (!isApiSuccess(historyResult)) throw new Error("Could not load conversation");
       const history = (historyResult.records || []) as unknown as Array<Record<string, unknown>>;
+      if (controller.signal.aborted) return;
 
+      const attachments = draftAttachments.flatMap(({ file, kind, docId }) => docId ? [{
+        doc_id: docId, filename: file.name, kind, size_bytes: file.size, mime_type: file.type,
+      }] : []);
+      turnUserExtra = attachments.length ? { attachments } : undefined;
+      if (hasPendingAttachments) setPrompt(current => current === prompt ? "" : current);
+      setPendingAttachments(EMPTY_ATTACHMENTS);
+      setOptimisticMessages(previous => [...previous, {
+        id: optimisticUserId, role: "user", content: text, extra: turnUserExtra,
+      }]);
       submissionStarted = true;
       await api.streamChat(
         {
@@ -1897,6 +1909,7 @@ export default function ChatPage({ api, userId, active = true, openedSession, op
           session_id: selectedSession,
           agent_name: selectedAgent,
           text,
+          attachmentIds: attachments.map(item => item.doc_id),
           queueLiveTask,
           history,
           language: chatLanguage,
@@ -1904,12 +1917,36 @@ export default function ChatPage({ api, userId, active = true, openedSession, op
           response_type: voiceResponse ? "mixed" : "text",
         },
         (response: AppResponseMessage) => {
-          if (controller.signal.aborted || selectedSessionRef.current !== selectedSession) {
+          if (controller.signal.aborted) {
             return;
           }
           const chunk = response.chunk_message;
           const content = String(chunk.content ?? "");
           if (!content) {
+            return;
+          }
+
+          if (chunk.data_type === "followup_turn") {
+            earlierTurns.push(...turnRecords("webui_fallback"));
+            turnText = content;
+            turnUserExtra = undefined;
+            turnAgent = response.agent_name;
+            reply = emptyReply;
+            assistantCitations = [];
+            assistantCitationStatus = undefined;
+            assistantFollowupQuestions = [];
+            setStreamingReply(emptyReply);
+            setStreamingCitations(EMPTY_CITATIONS);
+            setStreamingCitationStatus(undefined);
+            setStreamingFollowupQuestions(EMPTY_FOLLOWUPS);
+            setOptimisticMessages(EMPTY_MESSAGES);
+            void loadHistoryForSession(selectedSession, [...earlierTurns, ...turnRecords("webui_fallback")]);
+            return;
+          }
+          if (!isAsrChunk(response)) turnAgent = response.agent_name;
+
+          if (chunk.data_type === "event" && content === "VOICE_REPLY_UNAVAILABLE") {
+            setError(tr("The text reply is ready, but voice playback is unavailable.", "文字回复已完成，语音播报暂不可用。"));
             return;
           }
 
@@ -1933,7 +1970,7 @@ export default function ChatPage({ api, userId, active = true, openedSession, op
             setStreamingReply(reply);
           }
 
-          if (chunk.chunk_type === "final_chunk" && chunk.data_type === "audio") {
+          if (chunk.chunk_type === "final_chunk" && chunk.data_type === "audio" && selectedSessionRef.current === selectedSession) {
             try {
               if (enqueueStreamingPcmAudio(base64ToBytes(content))) {
                 audioChunkCount += 1;
@@ -1946,91 +1983,33 @@ export default function ChatPage({ api, userId, active = true, openedSession, op
         controller.signal,
       );
 
-      if (audioChunkCount > 0) {
+      if (audioChunkCount > 0 && selectedSessionRef.current === selectedSession) {
         scheduleStreamingAudioEnd();
       } else if (voiceResponse) {
         setNotice(tr("Text reply completed, but no voice audio was returned. Check TTS settings.", "文字回复已完成，但没有收到语音音频。请检查 TTS 配置。"));
       }
 
-      const completedAt = new Date().toISOString();
-      const fallbackRecords: HistoryRecord[] = [
-        ...uiMessagesToHistoryRecords(visibleSnapshot, userId, selectedSession, selectedAgent),
-        {
-          time: completedAt,
-          type: "user_text",
-          text,
-          role: "user",
-          user_id: userId,
-          session_id: selectedSession,
-          agent_name: selectedAgent,
-          source: "webui_fallback",
-        },
-        ...(reply.content.trim() || reply.events.length
-          ? [
-              {
-                time: completedAt,
-                type: "final_result",
-                text: reply.content,
-                role: "assistant",
-                reasoning_content: reply.reasoning,
-                user_id: userId,
-                session_id: selectedSession,
-                agent_name: selectedAgent,
-                source: "webui_fallback",
-                extra: { ...buildAssistantExtra(assistantCitations, assistantFollowupQuestions, assistantCitationStatus), processEvents: reply.events },
-              } as HistoryRecord,
-            ]
-          : []),
-      ];
       await refreshSessions();
-      await loadHistoryForSession(selectedSession, fallbackRecords);
-      setOptimisticMessages([]);
+      await loadHistoryForSession(selectedSession, [...earlierTurns, ...turnRecords("webui_fallback")]);
+      setOptimisticMessages(EMPTY_MESSAGES);
     } catch (e) {
-      if (selectedSessionRef.current !== selectedSession) return;
       if (isAbortLikeError(e) || controller.signal.aborted) {
         setNotice("");
-        const interruptedAt = new Date().toISOString();
-        const fallbackRecords: HistoryRecord[] = [
-          ...uiMessagesToHistoryRecords(visibleSnapshot, userId, selectedSession, selectedAgent),
-          {
-            time: interruptedAt,
-            type: "user_text",
-            text,
-            role: "user",
-            user_id: userId,
-            session_id: selectedSession,
-            agent_name: selectedAgent,
-            source: "webui_interrupted",
-          },
-          ...(reply.content.trim() || reply.events.length
-            ? [
-                {
-                  time: interruptedAt,
-                  type: "final_result",
-                  text: reply.content,
-                  role: "assistant",
-                  reasoning_content: reply.reasoning,
-                  user_id: userId,
-                  session_id: selectedSession,
-                  agent_name: selectedAgent,
-                  source: "webui_interrupted",
-                  extra: { ...buildAssistantExtra(assistantCitations, assistantFollowupQuestions, assistantCitationStatus), processEvents: reply.events },
-                } as HistoryRecord,
-              ]
-            : []),
-        ];
+        if (!submissionStarted) return;
         await refreshSessions();
-        await loadHistoryForSession(selectedSession, fallbackRecords);
-        setOptimisticMessages([]);
-      } else if (!submissionStarted || /^Error: HTTP 429:/.test(String(e)) && !reply.content && !reply.events.length) {
-        setOptimisticMessages(previous => previous.filter(message => message.id !== optimisticUserId));
-        setPrompt(draft => draft || prompt);
+        await loadHistoryForSession(selectedSession, [...earlierTurns, ...turnRecords("webui_interrupted")]);
+        setOptimisticMessages(EMPTY_MESSAGES);
+      } else if (!submissionStarted || /^Error: HTTP (400|401|403|413|422|429):/.test(String(e)) && !reply.content && !reply.events.length) {
+        restoreDraft();
         setError(chatActionError(e, tr, tr("Message not sent. Your draft is saved. Please try again.",
           "消息未发送，已保留草稿，请稍后重试。")));
       } else if (/^Error: HTTP 409:/.test(String(e)) && !reply.content && !reply.events.length) {
-        setOptimisticMessages((previous) => previous.filter((message) => message.id !== optimisticUserId));
-        setPrompt((draft) => draft || text);
+        restoreDraft();
         setError(tr("The previous run is still stopping. Your message is ready to resend.", "上一轮任务正在停止，待发送的消息已保留。"));
+      } else if (draftAttachments.length && /^Error: Run stopped: Could not attach files to this conversation$/.test(String(e))) {
+        draftAttachments = draftAttachments.map(item => ({ ...item, docId: undefined }));
+        restoreDraft();
+        setError(tr("Could not attach the files. Your draft is saved.", "附件添加失败，已保留草稿。"));
       } else {
         if (reply.content.trim() || reply.events.length) {
           setOptimisticMessages((previous) => [...previous, { id: uuid(), role: "assistant", content: reply.content, reasoningContent: reply.reasoning, toolEvents: reply.events, extra: buildAssistantExtra(assistantCitations, assistantFollowupQuestions, assistantCitationStatus) }]);
@@ -2039,26 +2018,28 @@ export default function ChatPage({ api, userId, active = true, openedSession, op
         if (reason) {
           setSendRestriction(reason);
           if (!reply.content.trim() && !reply.events.length) {
-            setOptimisticMessages(previous => previous.filter(message => message.id !== optimisticUserId));
-            setPrompt(draft => draft || prompt);
+            restoreDraft();
           }
         } else setError(sendFailureMessage(e, tr));
       }
     } finally {
-      if (activeChatAbortRef.current !== controller) return;
-      if (activeChatAbortRef.current === controller) {
-        activeChatAbortRef.current = null;
-      }
+      if (sessionRequests.current.get(selectedSession)?.controller !== controller) return;
+      sessionRequests.current.delete(selectedSession);
       setIsSending(false);
+      setIsUploadingAttachment(false);
       setStreamingReply(emptyReply);
-      setStreamingCitations([]);
+      setStreamingCitations(EMPTY_CITATIONS);
       setStreamingCitationStatus(undefined);
-      setStreamingFollowupQuestions([]);
+      setStreamingFollowupQuestions(EMPTY_FOLLOWUPS);
     }
-  }, [api, appendHistory, chatLanguage, enqueueStreamingPcmAudio, loadHistoryForSession, prompt, ragSessionAgentArgs, refreshHistory, refreshSessions, runBusy, scheduleStreamingAudioEnd, selectedAgent, selectedSession, sendingDisabled, stopActiveAudioPlayback, tr, userId, visibleMessages, voiceResponse]);
+  }, [api, chatLanguage, enqueueStreamingPcmAudio, hasPendingAttachments, historyMessages, isRecording, loadHistoryForSession,
+    pendingAttachments, prompt, promptText, ragSessionAgentArgs,
+    refreshSessions, runBusy, scheduleStreamingAudioEnd, selectedAgent, selectedSession, sendingDisabled, setError, setIsSending,
+    setIsUploadingAttachment, setNotice, setOptimisticMessages, setPendingAttachments, setPrompt, setSendRestriction, setStreamingCitationStatus, setStreamingCitations,
+    setStreamingFollowupQuestions, setStreamingReply, stopActiveAudioPlayback, tr, userId, visibleMessages, voiceResponse]);
 
   const sendVoiceBlobMessage = useCallback(async (blob: Blob) => {
-    if (!blob || runBusy || sendingDisabled) {
+    if (!blob || runBusy || sendingDisabled || sessionRequests.current.has(selectedSession)) {
       return;
     }
 
@@ -2067,12 +2048,15 @@ export default function ChatPage({ api, userId, active = true, openedSession, op
     setNotice("");
     setIsSending(true);
     setStreamingReply(emptyReply);
-    setStreamingCitations([]);
+    setStreamingCitations(EMPTY_CITATIONS);
     setStreamingCitationStatus(undefined);
+    setStreamingFollowupQuestions(EMPTY_FOLLOWUPS);
     stopActiveAudioPlayback();
     const visibleSnapshot = visibleMessages;
     const controller = new AbortController();
-    activeChatAbortRef.current = controller;
+    sessionRequests.current.set(selectedSession, {
+      controller, previousUserMessages: historyMessages.filter(message => message.role === "user").length,
+    });
     let asrText = "";
     let asrMessageId = "";
     let reply = emptyReply;
@@ -2080,6 +2064,12 @@ export default function ChatPage({ api, userId, active = true, openedSession, op
     let assistantCitationStatus: CitationStatus | undefined;
     let assistantFollowupQuestions: FollowupQuestion[] = [];
     let audioChunkCount = 0;
+    let followupText = "";
+    let turnAgent = selectedAgent;
+    const earlierTurns = uiMessagesToHistoryRecords(visibleSnapshot, userId, selectedSession, selectedAgent);
+    const turnRecords = (source: string) => streamedTurnRecords({ user_id: userId, session_id: selectedSession,
+      agent_name: turnAgent }, followupText || asrText, reply,
+    buildAssistantExtra(assistantCitations, assistantFollowupQuestions, assistantCitationStatus), source);
 
     try {
       const raw = await blobToAsrPcmBytes(blob);
@@ -2099,12 +2089,35 @@ export default function ChatPage({ api, userId, active = true, openedSession, op
           response_type: voiceResponse ? "mixed" : "text",
         },
         (response: AppResponseMessage) => {
-          if (controller.signal.aborted || selectedSessionRef.current !== selectedSession) {
+          if (controller.signal.aborted) {
             return;
           }
           const chunk = response.chunk_message;
           const content = String(chunk.content ?? "");
           if (!content) {
+            return;
+          }
+
+          if (chunk.data_type === "followup_turn") {
+            earlierTurns.push(...turnRecords("webui_fallback"));
+            followupText = content;
+            turnAgent = response.agent_name;
+            reply = emptyReply;
+            assistantCitations = [];
+            assistantCitationStatus = undefined;
+            assistantFollowupQuestions = [];
+            setStreamingReply(emptyReply);
+            setStreamingCitations(EMPTY_CITATIONS);
+            setStreamingCitationStatus(undefined);
+            setStreamingFollowupQuestions(EMPTY_FOLLOWUPS);
+            setOptimisticMessages(EMPTY_MESSAGES);
+            void loadHistoryForSession(selectedSession, [...earlierTurns, ...turnRecords("webui_fallback")]);
+            return;
+          }
+          if (!isAsrChunk(response)) turnAgent = response.agent_name;
+
+          if (chunk.data_type === "event" && content === "VOICE_REPLY_UNAVAILABLE") {
+            setError(tr("The text reply is ready, but voice playback is unavailable.", "文字回复已完成，语音播报暂不可用。"));
             return;
           }
 
@@ -2143,7 +2156,7 @@ export default function ChatPage({ api, userId, active = true, openedSession, op
             setStreamingReply(reply);
           }
 
-          if (chunk.chunk_type === "final_chunk" && chunk.data_type === "audio") {
+          if (chunk.chunk_type === "final_chunk" && chunk.data_type === "audio" && selectedSessionRef.current === selectedSession) {
             try {
               if (enqueueStreamingPcmAudio(base64ToBytes(content))) {
                 audioChunkCount += 1;
@@ -2160,7 +2173,7 @@ export default function ChatPage({ api, userId, active = true, openedSession, op
         setNotice(tr("No ASR text was returned. Please check ASR settings or try recording again.", "没有收到 ASR 识别结果，请检查 ASR 配置或重新录音。"));
       }
 
-      if (audioChunkCount > 0) {
+      if (audioChunkCount > 0 && selectedSessionRef.current === selectedSession) {
         scheduleStreamingAudioEnd();
       } else if (voiceResponse) {
         setNotice(tr("Text reply completed, but no voice audio was returned. Check TTS settings.", "文字回复已完成，但没有收到语音音频。请检查 TTS 配置。"));
@@ -2168,84 +2181,16 @@ export default function ChatPage({ api, userId, active = true, openedSession, op
 
       setVoiceBlob(null);
       setVoiceReadySeconds(0);
-      const completedAt = new Date().toISOString();
-      const fallbackRecords: HistoryRecord[] = [
-        ...uiMessagesToHistoryRecords(visibleSnapshot, userId, selectedSession, selectedAgent),
-        ...(asrText.trim()
-          ? [
-              {
-                time: completedAt,
-                type: "user_text",
-                text: asrText,
-                role: "user",
-                user_id: userId,
-                session_id: selectedSession,
-                agent_name: selectedAgent,
-                source: "webui_fallback",
-              } as HistoryRecord,
-            ]
-          : []),
-        ...(reply.content.trim() || reply.events.length
-          ? [
-              {
-                time: completedAt,
-                type: "final_result",
-                text: reply.content,
-                role: "assistant",
-                reasoning_content: reply.reasoning,
-                user_id: userId,
-                session_id: selectedSession,
-                agent_name: selectedAgent,
-                source: "webui_fallback",
-                extra: { ...buildAssistantExtra(assistantCitations, assistantFollowupQuestions, assistantCitationStatus), processEvents: reply.events },
-              } as HistoryRecord,
-            ]
-          : []),
-      ];
+      if (!promptText) setPrompt(current => current === prompt ? "" : current);
       await refreshSessions();
-      await loadHistoryForSession(selectedSession, fallbackRecords);
-      setOptimisticMessages([]);
+      await loadHistoryForSession(selectedSession, [...earlierTurns, ...turnRecords("webui_fallback")]);
+      setOptimisticMessages(EMPTY_MESSAGES);
     } catch (e) {
-      if (selectedSessionRef.current !== selectedSession) return;
       if (isAbortLikeError(e) || controller.signal.aborted) {
         setNotice("");
-        const interruptedAt = new Date().toISOString();
-        const fallbackRecords: HistoryRecord[] = [
-          ...uiMessagesToHistoryRecords(visibleSnapshot, userId, selectedSession, selectedAgent),
-          ...(asrText.trim()
-            ? [
-                {
-                  time: interruptedAt,
-                  type: "user_text",
-                  text: asrText,
-                  role: "user",
-                  user_id: userId,
-                  session_id: selectedSession,
-                  agent_name: selectedAgent,
-                  source: "webui_interrupted",
-                } as HistoryRecord,
-              ]
-            : []),
-          ...(reply.content.trim() || reply.events.length
-            ? [
-                {
-                  time: interruptedAt,
-                  type: "final_result",
-                  text: reply.content,
-                  role: "assistant",
-                  reasoning_content: reply.reasoning,
-                  user_id: userId,
-                  session_id: selectedSession,
-                  agent_name: selectedAgent,
-                  source: "webui_interrupted",
-                  extra: { ...buildAssistantExtra(assistantCitations, assistantFollowupQuestions, assistantCitationStatus), processEvents: reply.events },
-                } as HistoryRecord,
-              ]
-            : []),
-        ];
         await refreshSessions();
-        await loadHistoryForSession(selectedSession, fallbackRecords);
-        setOptimisticMessages([]);
+        await loadHistoryForSession(selectedSession, [...earlierTurns, ...turnRecords("webui_interrupted")]);
+        setOptimisticMessages(EMPTY_MESSAGES);
       } else {
         if (reply.content.trim() || reply.events.length) {
           setOptimisticMessages((previous) => [...previous, { id: uuid(), role: "assistant", content: reply.content, reasoningContent: reply.reasoning, toolEvents: reply.events, extra: buildAssistantExtra(assistantCitations, assistantFollowupQuestions, assistantCitationStatus) }]);
@@ -2255,17 +2200,18 @@ export default function ChatPage({ api, userId, active = true, openedSession, op
         else setError(sendFailureMessage(e, tr, true));
       }
     } finally {
-      if (activeChatAbortRef.current !== controller) return;
-      if (activeChatAbortRef.current === controller) {
-        activeChatAbortRef.current = null;
-      }
+      if (sessionRequests.current.get(selectedSession)?.controller !== controller) return;
+      sessionRequests.current.delete(selectedSession);
       setIsSending(false);
       setStreamingReply(emptyReply);
-      setStreamingCitations([]);
+      setStreamingCitations(EMPTY_CITATIONS);
       setStreamingCitationStatus(undefined);
-      setStreamingFollowupQuestions([]);
+      setStreamingFollowupQuestions(EMPTY_FOLLOWUPS);
     }
-  }, [api, appendHistory, chatLanguage, enqueueStreamingPcmAudio, loadHistoryForSession, ragSessionAgentArgs, refreshHistory, refreshSessions, runBusy, scheduleStreamingAudioEnd, selectedAgent, selectedSession, sendingDisabled, stopActiveAudioPlayback, tr, userId, visibleMessages, voiceResponse]);
+  }, [api, chatLanguage, enqueueStreamingPcmAudio, historyMessages, loadHistoryForSession, prompt, promptText, ragSessionAgentArgs, refreshSessions,
+    runBusy, scheduleStreamingAudioEnd, selectedAgent, selectedSession, sendingDisabled, setError, setIsSending, setNotice,
+    setOptimisticMessages, setPrompt, setSendRestriction, setStreamingCitationStatus, setStreamingCitations, setStreamingFollowupQuestions,
+    setStreamingReply, setVoiceBlob, setVoiceReadySeconds, stopActiveAudioPlayback, tr, userId, visibleMessages, voiceResponse]);
 
   const sendVoiceMessage = useCallback(async () => {
     if (!voiceBlob || runBusy) {
@@ -2419,6 +2365,7 @@ export default function ChatPage({ api, userId, active = true, openedSession, op
 
     try {
       setCallConnecting(true);
+      callAgentRef.current = selectedAgent;
       setBiMessages([]);
       biCurrentAssistantRef.current = emptyReply;
       biAssistantMsgIdRef.current = null;
@@ -2480,6 +2427,8 @@ export default function ChatPage({ api, userId, active = true, openedSession, op
         if (chunk.chunk_type === "final_chunk" && chunk.data_type === "event") {
           if (content === "STOP_PLAY") {
             playerRef.current.stop();
+          } else if (content === "VOICE_TOOL_TURN_FAILED") {
+            setError(tr("The voice request could not run. Please try again.", "本轮语音任务执行失败，请重试。"));
           }
           return;
         }
@@ -2525,7 +2474,10 @@ export default function ChatPage({ api, userId, active = true, openedSession, op
         setCallConnecting(false);
       };
 
-      ws.onclose = () => {
+      ws.onclose = (event) => {
+        if (event.code === 4403) {
+          setError(tr("Tool-enabled voice calls are unavailable. Please check your access or try again later.", "工具型智能体的语音通话暂不可用，请检查权限或稍后重试。"));
+        }
         setCallConnecting(false);
         setCallActive(false);
         setBiStatus("Disconnected");
@@ -2544,14 +2496,20 @@ export default function ChatPage({ api, userId, active = true, openedSession, op
 
   const sendCallText = useCallback(async () => {
     const text = callPrompt.trim();
+    const target = readAgentMention(callPrompt);
     const ws = wsRef.current;
-    if (!ws || ws.readyState !== WebSocket.OPEN || !text || sendingDisabled) {
+    if (!ws || ws.readyState !== WebSocket.OPEN || !target.text) {
+      return;
+    }
+    const restriction = chatRestriction(availability, target.end ? target.agent : callAgentRef.current);
+    if (restriction) {
+      setError(toolRestrictionMessage(restriction, tr));
       return;
     }
 
     await flushBiAssistant();
 
-    setBiMessages((prev) => [...prev, { id: uuid(), role: "user", content: text }]);
+    setBiMessages((prev) => [...prev, { id: uuid(), role: "user", content: target.text }]);
     setCallPrompt("");
 
     biCurrentAssistantRef.current = emptyReply;
@@ -2563,7 +2521,7 @@ export default function ChatPage({ api, userId, active = true, openedSession, op
         user_id: userId,
         session_id: selectedSession,
         response_type: "mixed",
-        agent_name: selectedAgent,
+        agent_name: callAgentRef.current,
         agent_args: {
           ...ragSessionAgentArgs,
           language: chatLanguage === "Auto" ? "Chinese" : chatLanguage,
@@ -2575,11 +2533,11 @@ export default function ChatPage({ api, userId, active = true, openedSession, op
         history: [],
       }),
     );
-  }, [callPrompt, chatLanguage, flushBiAssistant, ragSessionAgentArgs, selectedAgent, selectedSession, sendingDisabled, useEmotion, userId]);
+  }, [availability, callPrompt, chatLanguage, flushBiAssistant, ragSessionAgentArgs, selectedSession, setError, tr, useEmotion, userId]);
 
   useEffect(() => {
     return () => {
-      activeChatAbortRef.current?.abort();
+      voicePressActiveRef.current = false;
       stopActiveAudioPlayback();
       void stopOneShotRecorder();
       void stopVoiceCall();
@@ -2621,72 +2579,27 @@ export default function ChatPage({ api, userId, active = true, openedSession, op
     }
   };
 
-  const changeAgent = async (agentName: string, projectId?: string, fromPicker = false): Promise<void> => {
-    if (!agentName) return;
-    if (agentName === selectedAgent) {
-      explicitAgentRef.current = agentName;
-      return;
-    }
-    let nextSession: string | undefined;
-    const keepText = fromPicker && !!(restriction || chatRestriction(availability, agentName)) && !runBusy;
-    const keepDraft = !!projectId && !visibleMessages.length && !runBusy && !callActive && !callConnecting;
-    if (projectId && !keepDraft) {
-      try {
-        nextSession = (await api.createProjectSession(projectId)).session_id;
-      } catch (err) {
-        setError(chatActionError(err, tr, tr("Could not start a conversation. Please try again.", "会话创建失败，请重试。")));
-        return;
-      }
-    }
-    activeChatAbortRef.current?.abort();
-    activeChatAbortRef.current = null;
-    stopActiveAudioPlayback();
-    await stopOneShotRecorder();
-    if (callActive || callConnecting || wsRef.current) {
-      await stopVoiceCall();
-    }
-    storeChatAgent(agentName);
-    setSelectedAgent(agentName);
-    if (!keepDraft) {
-      const opened = startBlankSession("append", nextSession, keepText);
-      setSessionProject({ session: opened, projectId: projectId || null });
-    }
-    explicitAgentRef.current = agentName;
-    setSendRestriction(undefined);
-    setNotice(tr("New session started for selected agent.", "已为所选 Agent 开启新会话。"));
-  };
-
   useEffect(() => {
-    if (!openAgent?.name) {
-      return;
-    }
-    void changeAgent(openAgent.name);
-  }, [openAgent?.name, openAgent?.nonce]);
-
-  useEffect(() => {
-    // Pick a usable default only for an untouched conversation. A restored tab
-    // may still be waiting for history when the agents request finishes.
-    if (!active || !restricted || selectedSessionRef.current !== selectedSession || historyLoading
-      || historyAgentNameRef.current || explicitAgentRef.current
-      || pendingHistoryAgentSessionRef.current || runBusy || prompt || voiceBlob || callPrompt
-      || isRecording || callActive || callConnecting || isUploadingAttachment || optimisticMessages.length) return;
-    if (records.length) {
-      restoreHistoryAgent(records);
-      return;
-    }
-    if (openedSessionIdRef.current) return;
-    const next = qaAgent || chooseChatAgent(agents, agentConfigs, selectedAgent);
-    if (next !== selectedAgent) setSelectedAgent(next);
-  }, [active, restricted, historyLoading, selectedSession, records, runBusy, prompt, voiceBlob, callPrompt, isRecording,
-      callActive, callConnecting, isUploadingAttachment, optimisticMessages, qaAgent, selectedAgent, agents, agentConfigs, restoreHistoryAgent]);
+    if (!openAgent?.name || handledAgentOpenRef.current === openAgent.nonce) return;
+    handledAgentOpenRef.current = openAgent.nonce;
+    const name = openAgent.name;
+    void (async () => {
+      stopActiveAudioPlayback();
+      await stopOneShotRecorder();
+      if (wsRef.current) await stopVoiceCall();
+      startBlankSession("append", undefined, name);
+    })();
+  }, [openAgent, startBlankSession, stopActiveAudioPlayback, stopOneShotRecorder, stopVoiceCall]);
 
   const clearCurrentSession = async (): Promise<void> => {
     try {
       await api.deleteHistory(userId, selectedSession, true);
-      setRecords([]);
+      if (selectedSessionRef.current === selectedSession) {
+        setRecords([]);
+        setBiMessages([]);
+      }
       await refreshHistory();
-      setOptimisticMessages([]);
-      setBiMessages([]);
+      setOptimisticMessages(EMPTY_MESSAGES);
       setNotice(`已清空会话: ${selectedSession}`);
     } catch (e) {
       setError(chatActionError(e, tr, tr("Could not clear the conversation. Please try again.", "清空会话失败，请重试。")));
@@ -2696,7 +2609,7 @@ export default function ChatPage({ api, userId, active = true, openedSession, op
   const copyMessage = useCallback(
     async (message: UiMessage) => {
       try {
-        await copyTextToClipboard(message.content);
+        await copyTextToClipboard(message.role === "assistant" ? stripAssistantToolMarkup(message.content) : message.content);
         setCopiedMessageId(message.id);
       } catch (e) {
         setError(tr("Copy failed. Check clipboard permissions.", "复制失败，请检查剪贴板权限。"));
@@ -2712,7 +2625,7 @@ export default function ChatPage({ api, userId, active = true, openedSession, op
       }
       setExportingMessageId(message.id);
       try {
-        const normalized = normalizeMarkdownForRender(message.content);
+        const normalized = normalizeMarkdownForRender(stripAssistantToolMarkup(message.content));
         const title = assistantExportTitle(normalized);
         const saveHandle = await choosePdfSaveHandle(`${title}.pdf`);
         if (saveHandle === "cancelled") {
@@ -2743,6 +2656,7 @@ export default function ChatPage({ api, userId, active = true, openedSession, op
   const generatedFilesScope = JSON.stringify([userId, selectedSession]);
   const generatedFilesOpen = active && generatedFilesPanel?.scope === generatedFilesScope;
   const openGeneratedFiles = (file?: GeneratedFile) => setGeneratedFilesPanel({ scope: generatedFilesScope, file });
+  const openFilePreview = (file: PreviewFile) => setAttachmentPreview({ scope: generatedFilesScope, file });
   const emptyStateTitle = historyLoading
     ? tr("Loading session", "正在打开会话")
     : openedHistorySessionActive
@@ -2757,26 +2671,32 @@ export default function ChatPage({ api, userId, active = true, openedSession, op
   return (
     <div className="chat-workspace">
       <div className="chat-session-bar">
-        <label>
-          Agent
-          <select value={selectedAgent} onChange={(e) => void changeAgent(e.target.value, currentProject?.id, true)}>
-            {restricted && !agents.includes(selectedAgent) && <option value={selectedAgent}>{selectedAgent}</option>}
-            {agents.map((agent) => (
-              <option key={agent} value={agent}>
-                {agent}
-              </option>
-            ))}
-          </select>
-        </label>
-        <label className="chat-project-select">
-          {tr("Project", "项目")}
-          <select aria-label={tr("Conversation project", "会话项目")} value={currentProject?.id || ""}
-            disabled={projectSaving || sessionProject?.session !== selectedSession || projects.length === 0}
-            onChange={(event) => void changeSessionProject(event.target.value)}>
-            <option value="">{tr("No project", "无项目")}</option>
-            {projects.map(({ id, name }) => <option key={id} value={id}>{name}</option>)}
-          </select>
-        </label>
+        <div className="chat-session-selectors">
+          <label className="chat-agent-picker">
+            {tr("Agent", "智能体")}
+            <select value={agentPickerValue} disabled={canAppendToRun || callActive || callConnecting}
+              onChange={(event) => {
+                saveAgentSelection(selectedSession, event.currentTarget.value);
+                if (mentionEnd) setPrompt(prompt.slice(mentionEnd).trimStart());
+                setSendRestriction(undefined);
+                setError("");
+              }}>
+              <option value={AUTO_AGENT}>{tr("Auto", "Auto（自动选择）")}</option>
+              {agentPickerValue !== AUTO_AGENT && !Object.prototype.hasOwnProperty.call(agentConfigs, agentPickerValue)
+                && <option value={agentPickerValue}>{agentPickerValue}</option>}
+              {agentOptions.map(({ name }) => <option key={name} value={name}>{name}</option>)}
+            </select>
+          </label>
+          <label className="chat-project-select">
+            {tr("Project", "项目")}
+            <select aria-label={tr("Conversation project", "会话项目")} value={currentProject?.id || ""}
+              disabled={projectSaving || sessionProject?.session !== selectedSession || projects.length === 0}
+              onChange={(event) => void changeSessionProject(event.target.value)}>
+              <option value="">{tr("No project", "无项目")}</option>
+              {projects.map(({ id, name }) => <option key={id} value={id}>{name}</option>)}
+            </select>
+          </label>
+        </div>
         <label>
           {tr("Response Language", "回复语言")}
           <select value={chatLanguage} onChange={(e) => setChatLanguage(e.target.value as "Chinese" | "English" | "Cantonese" | "Auto")}>
@@ -2821,12 +2741,15 @@ export default function ChatPage({ api, userId, active = true, openedSession, op
           }
         }}>{tr("New Session", "新会话")}</button>
         <button type="button" onClick={() => openGeneratedFiles()}>{tr("Generated files", "生成文件")}</button>
-        <button className="btn-danger" onClick={() => void clearCurrentSession()}>{tr("Clear", "清空")}</button>
+        <button className="btn-danger" disabled={runBusy} onClick={() => void clearCurrentSession()}>{tr("Clear", "清空")}</button>
       </div>
       <GeneratedFilesDrawer key={generatedFilesScope} api={api} userId={userId} sessionId={selectedSession} tr={tr}
         open={generatedFilesOpen} file={generatedFilesOpen ? generatedFilesPanel.file : undefined}
         onSelect={openGeneratedFiles} onClose={() => setGeneratedFilesPanel(undefined)}
         refreshKey={`${runBusy}:${records.length}`} />
+      <FilePreviewDialog api={api} userId={userId} tr={tr}
+        file={active && attachmentPreview?.scope === generatedFilesScope ? attachmentPreview.file : undefined}
+        onClose={() => setAttachmentPreview(undefined)} />
       <Modal open={active && newSessionProject !== undefined} destroyOnHidden title={tr("New conversation", "新建会话")}
         onCancel={() => { if (!newSessionBusy) setNewSessionProject(undefined); }}
         onOk={() => void createSession(newSessionProject || "")} okText={tr("Create", "创建")} confirmLoading={newSessionBusy}>
@@ -2835,10 +2758,10 @@ export default function ChatPage({ api, userId, active = true, openedSession, op
           style={{ width: "100%" }} options={[{ value: "", label: tr("No project", "无项目") },
             ...projects.map(({ id, name }) => ({ value: id, label: name }))]} />
       </Modal>
-      <BackgroundRunPanel api={api} userId={userId} sessionId={selectedSession} active={active} streamingInMain={isSending} onBusy={setBackgroundBusy} onComplete={refreshHistory} tr={tr}
-        renderReplay={(reply) => <MessageTimeline content={reply.content} events={reply.events} tr={tr} baseUrl={api.baseUrl} userId={userId} onPreviewFile={openGeneratedFiles} />} />
+      <BackgroundRunPanel key={JSON.stringify([userId, selectedSession])} api={api} userId={userId} sessionId={selectedSession}
+        active={active} streamingInMain={isSending} onBusy={setBackgroundBusy} onComplete={refreshHistory} onReplay={setRecoveredRun} tr={tr} />
       <LiveTaskPanel key={JSON.stringify([userId, selectedSession])} api={api} userId={userId} sessionId={selectedSession}
-        active={active} liveAgent={isLiveAgent} sending={isSending} tr={tr} conversationTraceCount={conversationTrace.length}
+        active={active} liveAgent={showLiveAgent} sending={isSending} tr={tr} conversationTraceCount={conversationTrace.length}
         onPreviewFile={openGeneratedFiles}
         conversationTrace={<ToolTraceBlock events={conversationTrace} tr={tr} baseUrl={api.baseUrl} userId={userId} />}>
         <section className="chat-messages-pane chat-panel" ref={messagesPaneRef} onScroll={(event) => {
@@ -2847,7 +2770,8 @@ export default function ChatPage({ api, userId, active = true, openedSession, op
         }}>
           <div className="message-list">
             {visibleMessages.map((message) => {
-              const links = extractArtifactLinks(message.content, { baseUrl: api.baseUrl, userId, extra: message.extra });
+              const readableContent = message.role === "assistant" ? stripAssistantToolMarkup(message.content) : message.content;
+              const links = extractArtifactLinks(readableContent, { baseUrl: api.baseUrl, userId, extra: message.extra });
               if (message.role === "assistant") {
                 links.renderUrls = links.renderUrls.filter((url) => !generatedFileFromUrl(url, api.baseUrl, userId));
                 links.downloadUrls = links.downloadUrls.filter((url) => !generatedFileFromUrl(url, api.baseUrl, userId));
@@ -2855,7 +2779,15 @@ export default function ChatPage({ api, userId, active = true, openedSession, op
               const attachments = attachmentsFromExtra(message.extra);
               const citations = citationsFromExtra(message.extra);
               const followupQuestions = followupQuestionsFromExtra(message.extra);
-              const hasArtifactPreview = links.renderUrls.length > 0;
+              const previewLinks = new Map<string, PreviewFile>();
+              const inlineRenderUrls = links.renderUrls.filter((url) => {
+                const attachment = attachments.find((item) => item.render_url === url);
+                const file = fileFromRenderUrl(api.baseUrl, userId, url, attachment?.filename);
+                if (!file || !["office", "model", "code", "markdown", "audio"].includes(filePreviewKind(file.filename) || "")) return true;
+                previewLinks.set(url, file);
+                return false;
+              });
+              const hasArtifactPreview = inlineRenderUrls.length > 0;
               return (
                 <article key={message.id} className={`message-row ${message.role} ${hasArtifactPreview ? "with-artifacts" : ""}`}>
                   <div className="message-role-card">{message.role === "user" ? tr("You", "你") : "AI"}</div>
@@ -2876,6 +2808,11 @@ export default function ChatPage({ api, userId, active = true, openedSession, op
                               target="_blank"
                               rel="noreferrer"
                               title={attachment.filename}
+                              onClick={(event) => {
+                                if (!attachment.doc_id || !filePreviewKind(attachment.filename)) return;
+                                event.preventDefault();
+                                openFilePreview({ filename: attachment.filename, docId: attachment.doc_id });
+                              }}
                             >
                               <span>{attachment.kind === "image" ? tr("Image", "图片") : tr("Document", "文档")}</span>
                               <strong>{attachment.filename}</strong>
@@ -2886,9 +2823,9 @@ export default function ChatPage({ api, userId, active = true, openedSession, op
                       </div>
                     )}
                     <MessageTimeline content={message.content} events={message.toolEvents} reasoningContent={message.reasoningContent}
-                      citations={citations} tr={tr} baseUrl={api.baseUrl} userId={userId}
+                      citations={message.role === "assistant" ? citations : undefined} citationScope={message.id} tr={tr} baseUrl={api.baseUrl} userId={userId}
                       onPreviewFile={message.role === "assistant" ? openGeneratedFiles : undefined} />
-                    {message.role === "assistant" && <CitationList citations={citations} content={message.content} tr={tr} userId={userId} baseUrl={api.baseUrl} citationStatus={parseCitationStatus({ citation_status: message.extra?.citation_status })} />}
+                    {message.role === "assistant" && <CitationList citations={citations} content={readableContent} scope={message.id} tr={tr} userId={userId} baseUrl={api.baseUrl} citationStatus={parseCitationStatus({ citation_status: message.extra?.citation_status })} />}
                     {message.role === "assistant" && (
                       <FollowupQuestions
                         questions={followupQuestions}
@@ -2904,7 +2841,12 @@ export default function ChatPage({ api, userId, active = true, openedSession, op
                             {tr("Open Tencent Map", "打开腾讯地图")}
                           </a>
                         ))}
-                        {links.renderUrls.map((url) => (
+                        {Array.from(previewLinks, ([url, file]) => (
+                          <button key={url} type="button" onClick={() => openFilePreview(file)}>
+                            {tr("Preview", "预览")} {file.filename}
+                          </button>
+                        ))}
+                        {inlineRenderUrls.map((url) => (
                           <a key={`preview_${url}`} href={url} target="_blank" rel="noreferrer">
                             {tr("Preview", "预览")} {fileLinkName(url, api.baseUrl, tr("File", "文件"))}
                           </a>
@@ -2923,7 +2865,7 @@ export default function ChatPage({ api, userId, active = true, openedSession, op
                           <em>{tr("Rendered below", "已在下方渲染")}</em>
                         </summary>
                         <div className="artifact-preview-body">
-                          {links.renderUrls.map((fullUrl, index) => {
+                          {inlineRenderUrls.map((fullUrl, index) => {
                             const previewAttachment = attachments.find((attachment) => attachment.render_url === fullUrl);
                             const title = previewAttachment?.filename || fileLinkName(fullUrl, api.baseUrl, `${tr("File", "文件")} ${index + 1}`);
                             if (isImagePreview({ title, renderUrl: fullUrl, kind: previewAttachment?.kind, mimeType: previewAttachment?.mime_type })) {
@@ -2980,7 +2922,7 @@ export default function ChatPage({ api, userId, active = true, openedSession, op
                 <div className="message-role-card">AI</div>
                 <div className="message assistant">
                   <MessageTimeline content={streamingAssistant} events={streamingToolEvents} reasoningContent={streamingReasoning}
-                    citations={streamingCitations} tr={tr} baseUrl={api.baseUrl} userId={userId} />
+                    citations={streamingCitations} citationScope="streaming" streaming={isSending} tr={tr} baseUrl={api.baseUrl} userId={userId} />
                   {showWaitingIndicator && (
                     <div className="typing-indicator in-message" aria-live="polite" aria-label={tr("Waiting for assistant", "等待助手回复")}>
                       <span />
@@ -2988,7 +2930,7 @@ export default function ChatPage({ api, userId, active = true, openedSession, op
                       <span />
                     </div>
                   )}
-                  <CitationList citations={streamingCitations} content={streamingAssistant} tr={tr} userId={userId} baseUrl={api.baseUrl} citationStatus={streamingCitationStatus} />
+                  <CitationList citations={streamingCitations} content={stripAssistantToolMarkup(streamingAssistant)} scope="streaming" tr={tr} userId={userId} baseUrl={api.baseUrl} citationStatus={streamingCitationStatus} />
                   <FollowupQuestions
                     questions={streamingFollowupQuestions}
                     disabled={runBusy}
@@ -3014,9 +2956,7 @@ export default function ChatPage({ api, userId, active = true, openedSession, op
             onChange={(event) => {
               const files = Array.from(event.target.files ?? []);
               event.currentTarget.value = "";
-              if (files.length > 0) {
-                void uploadChatAttachments(files);
-              }
+              addDraftAttachments(files);
             }}
           />
           <input
@@ -3028,14 +2968,12 @@ export default function ChatPage({ api, userId, active = true, openedSession, op
             onChange={(event) => {
               const files = Array.from(event.target.files ?? []);
               event.currentTarget.value = "";
-              if (files.length > 0) {
-                void uploadChatAttachments(files);
-              }
+              addDraftAttachments(files);
             }}
           />
-          {(error || restrictionHint || isUploadingAttachment || isRecording || callConnecting) && (
-            <div className={`chat-status-line ${error ? "error" : ""}`}>
-              {error || restrictionHint ||
+          {(error || invalidMention || restrictionHint || isUploadingAttachment || isRecording || callConnecting) && (
+            <div className={`chat-status-line ${error || invalidMention ? "error" : ""}`}>
+              {error || (invalidMention && tr("Choose an available @agent.", "请选择列表中的 @智能体。")) || restrictionHint ||
                 (isUploadingAttachment
                   ? tr("Uploading attachment...", "正在上传附件...")
                   : isRecording
@@ -3056,24 +2994,23 @@ export default function ChatPage({ api, userId, active = true, openedSession, op
 
           {callActive ? (
             <div className="voice-call-panel chat-input-composer">
-              <div className="chat-input-shell">
-                <textarea
-                  rows={2}
-                  value={callPrompt}
-                  onChange={(e) => setCallPrompt(e.target.value)}
-                  onKeyDown={(event) => {
-                    if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing) {
-                      return;
-                    }
-                    event.preventDefault();
-                    if (callPrompt.trim()) {
-                      void sendCallText();
-                    }
-                  }}
-                  placeholder={tr("Enter to send, Shift+Enter for newline", "Enter 发送，Shift+Enter 换行")}
-                />
-                <div className="chat-input-actions">
-                  <button className="icon-button btn-primary" disabled={sendingDisabled} onClick={() => void sendCallText()} title={tr("Send Text", "发送文字")} aria-label={tr("Send Text", "发送文字")}>
+              <AgentMentionInput
+                value={callPrompt}
+                onChange={setCallPrompt}
+                options={agentOptions}
+                tr={tr}
+                onKeyDown={(event) => {
+                  if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing) {
+                    return;
+                  }
+                  event.preventDefault();
+                  if (readAgentMention(callPrompt).text) {
+                    void sendCallText();
+                  }
+                }}
+                placeholder={tr("Type a message or @ an agent", "输入消息，或使用 @ 指定智能体")}
+                actions={<>
+                  <button className="icon-button btn-primary" disabled={!readAgentMention(callPrompt).text} onClick={() => void sendCallText()} title={tr("Send Text", "发送文字")} aria-label={tr("Send Text", "发送文字")}>
                     <SendIcon />
                   </button>
                   <button className="icon-button" disabled title={tr("Call mode is recording", "电话模式正在录音")} aria-label={tr("Call mode is recording", "电话模式正在录音")}>
@@ -3087,39 +3024,46 @@ export default function ChatPage({ api, userId, active = true, openedSession, op
                   >
                     <PhoneIcon />
                   </button>
-                </div>
-              </div>
+                </>}
+              />
             </div>
           ) : (
             <div className="chat-input-composer">
-              <div className="chat-input-shell">
-                <textarea
-                  ref={promptTextareaRef}
-                  rows={2}
-                  value={prompt}
-                  onChange={(e) => setPrompt(e.target.value)}
-                  onKeyDown={(event) => {
-                    if (event.key === "Escape" && runBusy) {
-                      event.preventDefault();
-                      void stopCurrentResponse();
-                      return;
-                    }
-                    if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing) {
-                      return;
-                    }
+              <AgentMentionInput
+                inputRef={promptTextareaRef}
+                value={prompt}
+                onChange={setPrompt}
+                onPaste={pasteChatImages}
+                options={agentOptions}
+                tr={tr}
+                onKeyDown={(event) => {
+                  if (event.key === "Escape" && runBusy) {
                     event.preventDefault();
-                    if (prompt.trim()) {
-                      void sendTextMessage();
-                    } else if (voiceBlob) {
-                      void sendVoiceMessage();
-                    }
-                  }}
-                  placeholder={tr("Type a question. Enter to send, Shift+Enter for newline", "输入问题。Enter 发送，Shift+Enter 换行")}
-                />
-                <div className="chat-input-attachments">
+                    void stopCurrentResponse();
+                    return;
+                  }
+                  if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing) {
+                    return;
+                  }
+                  event.preventDefault();
+                  if (promptText || hasPendingAttachments) {
+                    if (canAppendToRun) void appendToCurrentRun();
+                    else void sendTextMessage();
+                  } else if (voiceBlob) {
+                    void sendVoiceMessage();
+                  }
+                }}
+                placeholder={tr("Type a message or @ an agent", "输入消息，或使用 @ 指定智能体")}
+                attachmentPreviews={<ChatComposerAttachments
+                  items={pendingAttachments}
+                  disabled={runBusy}
+                  onRemove={id => setPendingAttachments(previous => previous.filter(item => item.id !== id))}
+                  tr={tr}
+                />}
+                attachments={<>
                   <button
                     className="icon-button"
-                    disabled={runBusy || isUploadingAttachment}
+                    disabled={attachmentUnavailable}
                     onClick={() => openDocumentPicker()}
                     title={isUploadingAttachment ? tr("Uploading...", "上传中...") : tr("Upload Document", "上传文档")}
                     aria-label={isUploadingAttachment ? tr("Uploading...", "上传中...") : tr("Upload Document", "上传文档")}
@@ -3128,38 +3072,43 @@ export default function ChatPage({ api, userId, active = true, openedSession, op
                   </button>
                   <button
                     className="icon-button"
-                    disabled={runBusy || isUploadingAttachment}
+                    disabled={attachmentUnavailable}
                     onClick={() => openImagePicker()}
-                    title={isUploadingAttachment ? tr("Uploading...", "上传中...") : tr("Upload Image", "上传图片")}
+                    title={isUploadingAttachment ? tr("Uploading...", "上传中...") : tr("Upload or paste an image", "上传图片，也可直接粘贴截图")}
                     aria-label={isUploadingAttachment ? tr("Uploading...", "上传中...") : tr("Upload Image", "上传图片")}
                   >
                     <ImageIcon />
                   </button>
-                </div>
-                <div className="chat-input-actions">
-                  <button
-                    className={`icon-button ${runBusy ? "btn-stop chat-stop-response" : "btn-primary"}`}
-                    disabled={runBusy ? isStopping : sendingDisabled || isUploadingAttachment || (!prompt.trim() && !voiceBlob)}
-                    onClick={() => {
-                      if (runBusy) {
-                        void stopCurrentResponse();
-                        return;
-                      }
-                      void (prompt.trim() ? sendTextMessage() : sendVoiceMessage());
-                    }}
-                    title={runBusy ? tr("Stop current response", "中断当前回复") : voiceBlob && !prompt.trim() ? tr("Send Voice", "发送语音") : tr("Send Text", "发送文本")}
-                    aria-label={runBusy ? tr("Stop current response", "中断当前回复") : voiceBlob && !prompt.trim() ? tr("Send Voice", "发送语音") : tr("Send Text", "发送文本")}
+                </>}
+                actions={<>
+                  {runBusy && <button
+                    type="button"
+                    className="icon-button btn-stop chat-stop-response"
+                    disabled={isStopping}
+                    onClick={() => void stopCurrentResponse()}
+                    title={tr("Stop current response", "中断当前回复")}
+                    aria-label={tr("Stop current response", "中断当前回复")}
                   >
-                    {runBusy ? (
-                      <>
-                        <StopIcon />
-                        <span>{isStopping ? tr("Stopping…", "正在停止…") : tr("Stop response", "停止回复")}</span>
-                      </>
-                    ) : <SendIcon />}
+                    <StopIcon />
+                    <span>{isStopping ? tr("Stopping…", "正在停止…") : tr("Stop response", "停止回复")}</span>
+                  </button>}
+                  <button
+                    type="button"
+                    className="icon-button btn-primary"
+                    disabled={sendingDisabled || isUploadingAttachment || isStopping || isAddingFollowup || isRecording ||
+                      (canAppendToRun ? !promptText || hasPendingAttachments : runBusy || (!promptText && !hasPendingAttachments && !voiceBlob))}
+                    onClick={() => {
+                      if (canAppendToRun) void appendToCurrentRun();
+                      else void (promptText || hasPendingAttachments ? sendTextMessage() : sendVoiceMessage());
+                    }}
+                    title={canAppendToRun ? tr("Send to the active task", "追加到当前任务") : voiceBlob && !promptText && !hasPendingAttachments ? tr("Send Voice", "发送语音") : tr("Send message", "发送消息")}
+                    aria-label={canAppendToRun ? tr("Send to the active task", "追加到当前任务") : voiceBlob && !promptText && !hasPendingAttachments ? tr("Send Voice", "发送语音") : tr("Send message", "发送消息")}
+                  >
+                    <SendIcon />
                   </button>
                   <button
                     className={`icon-button voice-record-button ${isRecording ? "active recording" : ""}`}
-                    disabled={sendingDisabled || runBusy || isUploadingAttachment}
+                    disabled={sendingDisabled || runBusy || hasPendingAttachments}
                     onPointerDown={(event) => {
                       if (event.button !== 0) {
                         return;
@@ -3216,10 +3165,10 @@ export default function ChatPage({ api, userId, active = true, openedSession, op
                   >
                     <PhoneIcon />
                   </button>
-                </div>
-              </div>
+                </>}
+              />
               {isLiveAgent && <div className="live-task-submit">
-                <button type="button" disabled={sendingDisabled || runBusy || isUploadingAttachment || !prompt.trim()} onClick={() => void sendTextMessage(true)}>
+                <button type="button" disabled={sendingDisabled || runBusy || isRecording || (!promptText && !hasPendingAttachments)} onClick={() => void sendTextMessage(true)}>
                   {tr("Submit background task", "提交后台任务")}
                 </button>
               </div>}

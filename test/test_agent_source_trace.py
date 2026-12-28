@@ -38,6 +38,48 @@ def test_document_results_are_not_misclassified_as_webpages():
     assert extract_citations_from_tool_content({"content": "Just an execution log without a source"}) == []
 
 
+def test_loop_does_not_repeat_older_source_passages_after_each_tool_result():
+    agent = object.__new__(LoopAgent)
+    agent.user_id = "tester"
+    call = {"function": {"name": "read_file", "arguments": '{"path":"docs/policy.txt"}'}}
+    first, sources = agent._tool_context(call, ToolResult(success=True, content="Policy text"), [])
+    repeated, same_sources = agent._tool_context(call, ToolResult(success=True, content="Policy text"), sources)
+    other, updated = agent._tool_context(call, ToolResult(success=True, content="Different text"), sources)
+    assert "Citation ID:" in first
+    assert "Citation ID:" not in repeated and same_sources == sources
+    assert "Different text" in other and "Policy text" not in other
+    assert len(updated) == 2
+
+
+def test_loop_accepts_a_complete_stop_without_asking_the_termination_model(development_tools):
+    agent = object.__new__(LoopAgent)
+    _prepare_loop_agent_for_generate(agent)
+    agent._max_iterations = 2
+    agent._select_starting_skills = lambda *args: []
+    agent._generate_followup_questions = lambda *args, **kwargs: []
+    agent._call_llm = lambda *args, **kwargs: [_stream_chunk(content="Completed the report.", finish_reason="stop")]
+    agent.decide_termination = lambda *args: pytest.fail("Unnecessary termination model call")
+
+    chunks = list(agent.generate("Create a report"))
+    assert "".join(chunk.content for chunk in chunks if chunk.data_type == "text") == "Completed the report."
+
+
+def test_loop_does_not_treat_a_promise_as_a_complete_answer(development_tools):
+    agent = object.__new__(LoopAgent)
+    _prepare_loop_agent_for_generate(agent)
+    agent._max_iterations = 2
+    agent._select_starting_skills = lambda *args: []
+    agent._generate_followup_questions = lambda *args, **kwargs: []
+    replies = iter(["I'll fix the report.", "Completed the report."])
+    agent._call_llm = lambda *args, **kwargs: [_stream_chunk(content=next(replies), finish_reason="stop")]
+    decisions = []
+    agent.decide_termination = lambda *args: decisions.append("continue") or False
+
+    chunks = list(agent.generate("Create a report"))
+    assert decisions == ["continue"]
+    assert "Completed the report." in "".join(chunk.content for chunk in chunks if chunk.data_type == "text")
+
+
 def test_rag_returns_and_persists_traceable_document_sources():
     agent = object.__new__(RAGAgent)
     captured = {}
@@ -65,6 +107,7 @@ def test_loop_supplies_source_ids_to_model_and_returns_citations(tool_name, args
     agent = object.__new__(LoopAgent)
     _prepare_loop_agent_for_generate(agent)
     agent._max_iterations = 2
+    agent._select_starting_skills = lambda *args: []
     agent._should_emit_tool_intermediate = lambda name: True
     agent._execute_tool = lambda call: ToolResult(success=True, content=result)
     agent.decide_termination = lambda *args, **kwargs: True
@@ -107,7 +150,10 @@ def test_loop_includes_session_document_sources_without_tool_calls(development_t
 
     agent._call_llm = llm
     agent._build_messages = lambda query, system_instruction, history=None: [{"role": "system", "content": system_instruction}]
-    history = [{"type": "session_context", "text": "Policy text", "extra": {"attachments": [{"filename": "Policy.pdf", "doc_id": "doc_1"}]}}]
+    history = [{"type": "session_context", "text": "Policy text", "extra": {
+        "attachments": [{"filename": "Policy.pdf", "doc_id": "doc_1"}],
+        "source_excerpts": {"doc_1": {"start": 0, "end": len("Policy text")}},
+    }}]
     chunks = list(agent.generate("question", history=history))
     citations = json.loads(next(chunk.content for chunk in chunks if chunk.data_type == "citations"))
     assert citations[0]["type"] == "session_document"

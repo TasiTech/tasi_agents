@@ -1,5 +1,6 @@
-"""Writable Linux package environment inside a Kata session's existing, unprivileged UID."""
+"""Writable package environments for sessions mapped to distinct unprivileged UIDs."""
 import ctypes
+import errno
 import os
 from pathlib import Path
 import shutil
@@ -18,11 +19,14 @@ def _mount(source, dest, kind=None, flags=0, options=None):
     _call("mount", os.fsencode(source), os.fsencode(dest), kind, ctypes.c_ulong(flags), options)
 
 
-def _map_user(root):
+def _map_user(root, *, runc=False):
     uid, gid = os.geteuid(), os.getegid()
     if not 10000 < uid < 65533 or uid != gid:
         raise RuntimeError("A dedicated unprivileged session identity is required")
-    _call("unshare", 0x10000000 | 0x00020000)  # NEWUSER, NEWNS
+    flags = 0x10000000 | 0x00020000  # NEWUSER, NEWNS
+    if runc:
+        flags |= 0x20000000 | 0x08000000  # NEWPID, NEWIPC
+    _call("unshare", flags)
     Path("/proc/self/setgroups").write_text("deny")
     inside = 0 if root else uid
     for name, value in (("uid", uid), ("gid", gid)):
@@ -30,6 +34,29 @@ def _map_user(root):
     if os.geteuid() != inside or os.getegid() != inside:
         raise RuntimeError("Session user mapping failed")
     _mount("none", "/", flags=16384 | 262144)  # recursive private
+
+
+def enter_runc_namespace():
+    _map_user(True, runc=True)
+    child = os.fork()
+    if child:
+        _, status = os.waitpid(child, 0)
+        code = os.waitstatus_to_exitcode(status)
+        os._exit(code if code >= 0 else 128 - code)
+
+    # Prefer a process-only view. Older kernels may support a private
+    # procfs without the subset option. Neither branch uses the outer procfs.
+    try:
+        _mount("proc", "/proc", b"proc", 2 | 4 | 8, b"subset=pid")
+    except OSError as exc:
+        if exc.errno not in (errno.EINVAL, errno.EOPNOTSUPP):
+            raise
+        _mount("proc", "/proc", b"proc", 2 | 4 | 8)
+    if os.getpid() != 1 or os.readlink("/proc/self") != "1":
+        raise RuntimeError("The root worker requires a private process namespace")
+    _mount("tmpfs", "/dev/shm", b"tmpfs", 2 | 4 | 8, b"mode=1777,size=64m")
+    if Path("/dev/mqueue").is_dir():
+        _mount("tmpfs", "/dev/mqueue", b"tmpfs", 2 | 4 | 8, b"mode=0555,size=64k")
 
 
 def _session_workspace(home: Path):
@@ -115,40 +142,29 @@ def _seed(folder):
     apt = folder / "etc/apt/apt.conf.d"
     if apt.is_dir():
         # There is only one UID inside this namespace. APT cannot drop to _apt.
-        (apt / "99tasi").write_text('APT::Sandbox::User "root";\nAcquire::Retries "2";\n')
+        (apt / "99tasi").write_text(
+            'APT::Sandbox::User "root";\nAcquire::Retries "2";\nDPkg::Lock::Timeout "60";\n'
+        )
 
 
 def _apt_space(folder):
     # APT refuses even a local .deb when seccomp blocks statvfs. Give just
     # its downloader the configured quota instead of the backing disk size.
     # The kernel filter and the manager's actual storage checks stay active.
-    if not all(Path("/usr/bin", name).exists() for name in ("apt-get", "cc", "ld.so")):
+    lib = Path("/opt/tasi/tasi-apt-space.so")
+    if not lib.is_file() or not all(Path("/usr/bin", name).exists() for name in ("apt-get", "ld.so")):
         return
-    lib = folder / "apt-space.so"
-    if not lib.exists():
-        subprocess.run(["/usr/bin/cc", "-shared", "-fPIC", "-x", "c", "-o", str(lib), "-"],
-                       input=b"""
-#define _GNU_SOURCE
-#include <stdlib.h>
-#include <sys/statvfs.h>
-#include <string.h>
-int statvfs(const char *path, struct statvfs *s) {
-    memset(s, 0, sizeof *s);
-    s->f_bsize = s->f_frsize = 4096;
-    s->f_blocks = s->f_bfree = s->f_bavail = (unsigned long)atoi(getenv("TASI_WORKSPACE_GIB") ?: "1") << 18;
-    return 0;
-}
-extern __typeof(statvfs) statvfs64_compat __asm__("statvfs64") __attribute__((alias("statvfs")));
-""", check=True, timeout=20)
     for command in ("apt", "apt-get"):
         wrapper = folder / command
-        wrapper.write_text(f'#!/bin/sh\nexec /usr/bin/ld.so --preload {lib} /usr/bin/{command} "$@"\n')
+        lock = f"/usr/bin/flock -o -w 60 {folder / 'apt.lock'} " if Path("/usr/bin/flock").is_file() else ""
+        wrapper.write_text(f'#!/bin/sh\nexec {lock}/usr/bin/ld.so --preload {lib} /usr/bin/{command} "$@"\n')
         wrapper.chmod(0o755)
 
 
-def enter(folder):
-    """Only called after the UID drop, Kata verification and disk guard."""
-    _map_user(True)
+def enter(folder, *, mapped_runc=False):
+    """Set up the workspace and the session's package filesystem."""
+    if not mapped_runc:
+        _map_user(True)
     old = os.umask(0o022)
     try:
         # Hide other turns' scratch directories and give package maintainer
@@ -167,18 +183,37 @@ def enter(folder):
                            check=True, timeout=60)
         else:
             _seed(base)
+        if (base / "upper").is_symlink() or not (base / "upper").is_dir():
+            raise RuntimeError("Invalid package filesystem")
         (base / "root").mkdir(mode=0o700)
         options = f"lowerdir=/usr,upperdir={base}/upper,workdir={base}/work,userxattr,index=off"
-        _mount("overlay", "/usr", b"overlay", 2 | 4, os.fsencode(options))
+        try:
+            _mount("overlay", "/usr", b"overlay", 2 | 4, os.fsencode(options))
+        except OSError as exc:
+            if not mapped_runc or exc.errno not in (errno.EPERM, errno.EINVAL, errno.ENODEV, errno.EOPNOTSUPP):
+                raise
+            # Older kernels may support isolated namespaces but not overlayfs
+            # within them. Keep the workspace writable for venvs and npm.
+            _mount(base / "root", "/root", flags=4096)
+            _session_workspace(Path("/root"))
+            return
         for name in ("etc", "var", "root"):
-            _mount(base / name, "/" + name, flags=4096)  # MS_BIND
+            if (base / name).is_symlink() or not (base / name).is_dir():
+                raise RuntimeError("Invalid package filesystem")
+            _mount(base / name, "/" + name, flags=4096)
         _session_workspace(Path("/root"))
-        _apt_space(base)
+        if not mapped_runc:
+            _apt_space(base)
         os.environ.update(PATH=f"{base}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
                           DEBIAN_FRONTEND="noninteractive", PIP_ROOT_USER_ACTION="ignore",
                           PIP_NO_CACHE_DIR="1", TASI_SESSION_ROOT=str(folder))
     finally:
         os.umask(old)
+
+
+def prepare_apt():
+    if "TASI_SESSION_ROOT" in os.environ:
+        _apt_space(Path(os.environ["TMPDIR"]) / "system")
 
 
 def checkpoint():

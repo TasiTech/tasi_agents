@@ -5,6 +5,7 @@ import uuid
 from typing import Any, Dict, Generator, List, Optional
 
 from src.agent.base_agent import BaseAgent
+from src.agent.runtime.steering import checkpoint
 from src.common import logger
 from src.common.messages import ChunkMessage
 from src.agent.workflow.context import WorkflowRuntimeContext
@@ -77,6 +78,10 @@ class WorkflowRunner:
                     break
                 if current not in definition.nodes:
                     raise ValueError(f"Workflow node {current} not found")
+
+                update = checkpoint(self.agent)
+                context.apply_live_input(update)
+                yield from update.chunks(self.agent.name)
 
                 node = definition.nodes[current]
                 state["current_node"] = current

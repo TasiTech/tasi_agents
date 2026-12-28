@@ -1,6 +1,5 @@
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
-from queue import Queue
 from types import SimpleNamespace
 
 import pytest
@@ -113,6 +112,7 @@ def test_usage_api_private_reads_admin_limits_and_idempotent_run_charging(server
 
 
 def test_activity_summary_counts_turns_agent_dispatch_and_retrievals_once(server, runtime, monkeypatch):
+    from src.agent.agents_manager import AgentsManager
     from src.agent.runtime import store, usage
     from src.api.sys_api import kb_api
     from src.apps.interactive_app import InteractiveApp
@@ -132,12 +132,14 @@ def test_activity_summary_counts_turns_agent_dispatch_and_retrievals_once(server
     assert run_store.create(request(), "background", run_store.settings())[1] is False
 
     agent = SimpleNamespace(user_id="alice", name="analyst")
-    app = SimpleNamespace(user_id="alice", session="chat", agent=agent, response_type="text", tts=None,
-                          response_queue=Queue(), _agent_generate=lambda query, images: iter(()))
+    monkeypatch.setattr(AgentsManager, "create_agent", lambda *args, **kwargs: agent)
+    app = InteractiveApp(request(), resolved_config={"agent_class": "LLMAgent", "name": "analyst"})
+    monkeypatch.setattr(app, "_agent_generate", lambda query, images: iter(()))
     app._background_usage_recorded = True
-    InteractiveApp.generate(app, "Background question")
+    app.generate("Background question")
     app._background_usage_recorded = False
-    InteractiveApp.generate(app, "Foreground question")
+    app.generate("Foreground question")
+    assert not getattr(app, "run_error", None)
     record_agent_invocation(SimpleNamespace(user_id="alice", name="researcher"))
 
     query = {"user_id": "alice", "kb_id": "reports", "query": "policy"}

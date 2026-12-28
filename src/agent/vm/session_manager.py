@@ -274,6 +274,7 @@ class Task:
         self.native = native
         self.plain_docker = os.getenv("TASI_CONTAINER_RUNTIME") == "runc"
         self.root_user = False
+        self.runc_session_root = False
         self.manager_uid = 0
         self.layer = None
         self.agent_user = False
@@ -308,12 +309,15 @@ class Task:
         worker, child = socket.socketpair()
         if self.plain_docker:
             env["TASI_CONTAINER_RUNTIME"] = "runc"
-            env["TASI_RUNC_ROOT" if self.root_user else "TASI_AGENT_USER"] = "1"
+            if self.runc_session_root:
+                env["TASI_RUNC_ROOT"] = "2"
+            else:
+                env["TASI_RUNC_ROOT" if self.root_user else "TASI_AGENT_USER"] = "1"
         if self.layer:
             env["TASI_PACKAGE_DIR"] = str(self.layer)
         if self.skills is not None:
             env["TASI_SKILLS_MOUNTED"] = "1"
-            if not self.native:
+            if not self.native and self.skills != self.work / ".skills":
                 env["TASI_SKILLS_SOURCE"] = str(self.skills)
         if self.mcp_network:
             env["TASI_MCP_NETWORK"] = "1"
@@ -407,9 +411,10 @@ def _relay(peer, worker, first, rest, check, timeout):
 
 
 class Manager:
-    def __init__(self, sessions=2, timeout=1800, *, root_enabled=False):
+    def __init__(self, sessions=2, timeout=1800, *, root_enabled=False, isolated_root=False):
         self.limit, self.timeout = (1 if root_enabled else sessions), timeout
         self.root_enabled = root_enabled
+        self.isolated_root = isolated_root
         self.lock = threading.Lock()
         self.active = set()
 
@@ -447,9 +452,15 @@ class Manager:
             if not task.native and agent in {"LoopAgent", "LiveAgent", "WorkflowAgent"}:
                 layer = os.getenv("TASI_ROOT_LAYER", "")
                 if task.plain_docker:
-                    if layer:
+                    if self.isolated_root:
+                        if not re.fullmatch(r"[0-9a-f]{64}", layer):
+                            raise Rejected("resources")
+                        task.runc_session_root = True
+                        task.layer = task.work.parent / ("packages-runc-" + layer)
+                    elif layer:
                         raise Rejected("resources")
-                    task.root_user = self.root_enabled
+                    else:
+                        task.root_user = self.root_enabled
                 elif re.fullmatch("[0-9a-f]{64}", layer):
                     task.layer = task.work.parent / ("packages-" + layer)
                 else:
@@ -471,8 +482,10 @@ class Manager:
                 key, task = self.reserve(req)
                 task.prepare(limit)
                 if req.get("config", {}).get("agent_class") in {"LoopAgent", "LiveAgent", "WorkflowAgent"}:
-                    task.skills = task.mounts.enter_context(
-                        stage_skills(task.work, req.get("skills"), link=task.plain_docker))
+                    task.skills = task.mounts.enter_context(stage_skills(
+                        task.work, req.get("skills"), in_workspace=task.plain_docker and not task.runc_session_root,
+                        owner=task.manager_uid,
+                    ))
                 _storage(DATA, limit)
                 with task.start() as worker:
                     result = _relay(peer, worker, first, rest, lambda: _storage(DATA, limit), self.timeout)
@@ -572,7 +585,7 @@ def serve():
     for root in (DATA, TEMP):
         _directory(root, manager_uid, gid=ACCESS_GROUP, mode=0o710, previous_uid=MANAGER_UID if plain_docker else 0)
     resource.setrlimit(resource.RLIMIT_NPROC, (128, 128))
-    manager = Manager(root_enabled=root_enabled)
+    manager = Manager(root_enabled=root_enabled, isolated_root=plain_docker and os.getenv("TASI_RUNC_ROOT") == "2")
     slots = threading.BoundedSemaphore(manager.limit + 2)
 
     def handle(peer):
@@ -617,8 +630,11 @@ def _run_worker(command):
     import guest_limits
 
     plain_docker = os.getenv("TASI_CONTAINER_RUNTIME") == "runc"
-    runc_root = plain_docker and command == "worker" and os.getenv("TASI_RUNC_ROOT") == "1"
-    if sys.platform != "linux" or (os.geteuid() == 0) != runc_root:
+    legacy_root = plain_docker and command == "worker" and os.getenv("TASI_RUNC_ROOT") == "1"
+    mapped_root = plain_docker and (command == "runc-root-probe" or (
+        command == "worker" and os.getenv("TASI_RUNC_ROOT") == "2"
+    ))
+    if sys.platform != "linux" or (os.geteuid() == 0) != legacy_root or (command == "runc-root-probe" and not mapped_root):
         raise RuntimeError("Unexpected session worker identity")
     identity = guest_limits.container_identity() if plain_docker else guest_limits.verify_guest()
     if os.environ.get("TASI_KATA_NATIVE") == "1":
@@ -630,13 +646,22 @@ def _run_worker(command):
         # Re-exec as the nonzero UID to discard namespace setup capabilities.
         os.environ["TASI_AGENT_USER"] = "1"
         os.execv(WORKER[0], WORKER)
-    disk_guard.install(runc_root=runc_root,
+    if mapped_root:
+        import session_root
+
+        session_root.enter_runc_namespace()
+        if command == "worker":
+            session_root.enter(os.environ.pop("TASI_PACKAGE_DIR"), mapped_runc=True)
+    disk_guard.install(runc_root=legacy_root or mapped_root,
                        deny_namespace_changes=plain_docker or os.environ.get("TASI_KATA_NATIVE") == "1"
-                       or os.environ.get("TASI_AGENT_USER") == "1")
-    if command == "probe":
+                       or os.environ.get("TASI_AGENT_USER") == "1",
+                       deny_mounts=plain_docker)
+    if command in ("probe", "runc-root-probe"):
         print(json.dumps(identity))
         return
-    if "TASI_PACKAGE_DIR" in os.environ:
+    if mapped_root:
+        session_root.prepare_apt()
+    elif "TASI_PACKAGE_DIR" in os.environ:
         import session_root
         session_root.enter(os.environ.pop("TASI_PACKAGE_DIR"))
     os.environ["TASI_SANDBOX_RESOURCES"] = json.dumps(guest_limits.allocation())
@@ -670,7 +695,7 @@ if __name__ == "__main__":
     if sys.argv[1:] == ["kill-session"]:
         _signal_session()
         raise SystemExit(0)
-    if sys.argv[1:] in (["worker"], ["probe"], ["agent"]):
+    if sys.argv[1:] in (["worker"], ["probe"], ["agent"], ["runc-root-probe"]):
         _run_worker(sys.argv[1])
         raise SystemExit(0)
     if sys.argv[1:] == ["native-probe"] and os.geteuid() != 0:

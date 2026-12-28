@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>MCP OAuth</title>
+  <style>
+    :root { color-scheme: light dark; font: 16px system-ui, sans-serif; }
+    body { margin: 0; min-height: 100vh; display: grid; place-items: center; }
+    main { padding: 24px; max-width: 420px; }
+    h1 { font-size: 1.4rem; margin: 0 0 12px; }
+    p { line-height: 1.5; }
+    progress { width: 100%; accent-color: #157560; }
+    #en:not(:target), #en:target ~ #zh { display: none; }
+  </style>
+</head>
+<body>
+  <main>
+    <section id="en" lang="en" role="status">
+      <h1>Preparing MCP authorization…</h1>
+      <p>The sign-in page will open as soon as the service responds.</p>
+      <progress aria-hidden="true"></progress>
+    </section>
+    <section id="zh" role="status">
+      <h1>正在准备 MCP 授权…</h1>
+      <p>连接授权服务后会自动跳转。</p>
+      <progress aria-hidden="true"></progress>
+    </section>
+  </main>
+</body>
+</html>

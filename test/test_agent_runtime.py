@@ -116,6 +116,43 @@ class WriteTool(BaseTool):
         return ToolResult(success=True, content="sent")
 
 
+@pytest.mark.parametrize("outcome", ["verified", "failed", "skipped"])
+def test_auto_lookup_only_delivers_an_answer_after_verification(runtime, monkeypatch, development_tools, outcome):
+    from src.agent.loop_agent import LoopAgent
+    from src.agent.providers.llm.response import ProviderResponse
+
+    agent = LoopAgent(user_id="alice", session_id="lookup", tools=[], args={"_route_evidence": ["web_search"]})
+    monkeypatch.setattr(agent, "_generate_followup_questions", lambda *args, **kwargs: [])
+    answers, executed = [], []
+
+    def execute(call):
+        executed.append(call["function"]["name"])
+        return ToolResult(success=outcome == "verified", content="Source: observed temperature 12°C" if outcome == "verified" else "")
+
+    def response(messages, **kwargs):
+        answers.append(messages[-1])
+        delta = {"content": "Unverified claim: 35°C"}
+        reason = "stop"
+        if len(answers) == 2 and outcome != "skipped":
+            assert "verify the result before answering" in messages[0]["content"]
+            delta = {"tool_calls": [{"id": "weather", "index": 0, "function": {
+                "name": "web_search", "arguments": '{"query":"Beijing weather"}'}}]}
+            reason = "tool_calls"
+        elif len(answers) == 3 and outcome == "verified":
+            assert "12°C" in messages[-1]["content"]
+            delta = {"content": "Retrieved temperature: 12°C"}
+        return iter([ProviderResponse.from_payload({"choices": [{"delta": delta, "finish_reason": reason}]})])
+
+    monkeypatch.setattr(agent, "_call_llm", response)
+    monkeypatch.setattr(agent, "_execute_tool", execute)
+    parts = list(agent.generate("Check the current weather"))
+    answer = "".join(part.content for part in parts if part.data_type == "text")
+    assert "35°C" not in answer
+    assert executed == ([] if outcome == "skipped" else ["web_search"])
+    assert len(answers) == (2 if outcome == "skipped" else 3)
+    assert ("12°C" in answer) if outcome == "verified" else ("核实" in answer)
+
+
 def test_prompts_and_tool_reviews_only_use_the_admin_environment(runtime, monkeypatch, development_tools):
     from src.agent.base_agent import agent_runtime_args_from_config, delegated_agent_args
     from src.agent.prompt_builder import build_agent_prompt

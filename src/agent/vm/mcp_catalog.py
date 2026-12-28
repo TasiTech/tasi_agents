@@ -49,7 +49,13 @@ def _servers(user, issues=None):
         elif issues is not None:
             issues[name] = "invalid_config"
     for name, identity in mcp_oauth.grants(user).items():
-        servers[name] = {"type": "streamable-http", "url": reserved[name]["url"], "oauth_grant": identity}
+        config = servers.get(name)
+        if config is None:
+            profile = reserved.get(name)
+            if profile is None:
+                continue
+            config = {"type": "streamable-http", "url": profile["url"]}
+        servers[name] = {**config, "oauth_grant": identity}
     return servers
 
 
@@ -81,7 +87,8 @@ def _connection(config, user, name):
     connection = {"type": kind, **{key: config[key] for key in keys if key in config}}
     if identity := config.get("oauth_grant"):
         token = mcp_oauth.token_for(user, name, identity)
-        connection["headers"] = {"Authorization": f"Bearer {token}"}
+        headers = {key: value for key, value in connection.get("headers", {}).items() if key.casefold() != "authorization"}
+        connection["headers"] = {**headers, "Authorization": f"Bearer {token}"}
     return connection
 
 

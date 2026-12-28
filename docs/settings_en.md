@@ -26,6 +26,10 @@ Save rules:
 
 The project `config/config.yaml` provides base settings. See the [Configuration Guide](config_en.md) for the load order.
 
+`.env` provides deployment defaults. Manage service startup, sign-in and access, schedule defaults, and model connection options through deployment and server configuration. Office preview is under Document Parsing. Secrets and request objects that can contain credentials show their configured status.
+
+Save each form with the button in its top right corner. Service startup preferences and database connection changes apply at restart. Stop the existing deployment before applying a different deployment name. The initial administrator form in Users applies when initializing a new database.
+
 ---
 
 ## 2. Tab Overview
@@ -107,6 +111,8 @@ llms:
 ```
 
 Live models are saved to `live_models` and `default_live_model` with the same field shape.
+
+Under **Generation parameters**, set temperature, Top P, maximum output tokens, frequency penalty, and presence penalty for each model. Fill in only the parameters the model supports. Values are stored under the model's `generation` mapping. Blank fields use the model's default configuration. Maximum output tokens maps to `max_completion_tokens`.
 
 Built-in LLM provider choices include `openai`, `deepseek`, `qwen`, `vllm`, `kimi`, `moonshot`, `zhipu`, `stepfun`, `doubao`, and `siliconflow`. Changing a provider applies an example model name and URL; verify them before saving.
 

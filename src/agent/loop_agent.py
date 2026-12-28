@@ -20,7 +20,9 @@ from src.agent.base_agent import (
     response_language_instruction,
 )
 from src.agent.prompt_builder import build_agent_prompt, render_skill_index
+from src.agent.runtime.steering import SteeringUpdate, checkpoint
 from src.agent.sandbox.context import sandbox_execution_scope, sandbox_tool_context
+from src.agent.providers.llm.dsml import ToolCallFormatError
 from src.agent.providers.llm.response import ThinkStreamFilter, strip_think_content
 from src.common.citations import (
     annotate_used_citations,
@@ -36,6 +38,9 @@ from src.common.citations import (
 from src.common.messages import ChunkMessage
 from src.common import logger
 from src.common.session_store import append_session_tool_calls, append_session_tool_result
+
+DEFAULT_TOOL_ITERATIONS = 15
+DEFAULT_TOOL_REPAIR_ROUNDS = 2
 
 class LoopAgent(BaseAgent):
     def __init__(self, 
@@ -63,8 +68,8 @@ class LoopAgent(BaseAgent):
         self.tool_calls: List[Dict[str, Any]] = []
         logger.info(f"Initialized LoopAgent with {len(self.sub_agents) if self.sub_agents else 0} sub-agents.")
         self._max_iterations = _coerce_int_range(
-            self.args.get("max_iterations", self.args.get("max_iteration", 15)),
-            15,
+            self.args.get("max_iterations", self.args.get("max_iteration", DEFAULT_TOOL_ITERATIONS)),
+            DEFAULT_TOOL_ITERATIONS,
             min_value=1,
             max_value=100,
         )
@@ -77,20 +82,24 @@ class LoopAgent(BaseAgent):
         stream: bool = True,
         with_tools: bool = True,
         response_format: Optional[Dict[str, Any]] = None,
+        steering: bool = False,
         **kwargs: Any,
     ) -> Any:
         logger.debug(f"Calling LLM provider for model: {self.model_name}, stream: {stream}, with_tools: {with_tools}")
-        from src.agent.runtime.usage import metered_completion
+        from src.agent.runtime.steering import completion
         temperature = getattr(self, "temperature", None)
         if "temperature" not in kwargs and temperature is not None:
             kwargs["temperature"] = temperature
+        if kwargs.get("auxiliary") is True:
+            with_tools = False
 
         with sandbox_execution_scope(self):
             tools = [tool.to_openai_schema() for tool in self._visible_tools()] if self.tools and with_tools else None
-        response = metered_completion(
+        response = completion(
             self,
             messages=messages,
             stream=stream,
+            steering=steering,
             tools=tools,
             tool_choice=self.tool_choices if with_tools else None,
             response_format=response_format,
@@ -445,6 +454,21 @@ class LoopAgent(BaseAgent):
         except Exception as e:
             logger.warning("Failed to persist session tool result: %s", e)
 
+    def _tool_context(self, tool_call, tool_result, collected_citations):
+        text = tool_result.model_text()
+        if not tool_result.success:
+            return text, collected_citations
+        known = {source["id"] for source in collected_citations}
+        sources = extract_citations_from_tool_content(
+            tool_result.content, tool_name=tool_call["function"]["name"],
+            tool_args=json.loads(tool_call["function"].get("arguments") or "{}"),
+            user_id=getattr(self, "user_id", ""),
+        )
+        fresh = [source for source in sources if source["id"] not in known]
+        if fresh:
+            text += "\n\n## Sources from this result\n" + format_kb_context([], fresh)
+        return text, merge_citations(collected_citations, fresh)
+
     @classmethod
     def _extract_json_object(cls, text: str) -> Optional[Dict[str, Any]]:
         """Try to recover a JSON object from raw model output."""
@@ -496,7 +520,7 @@ class LoopAgent(BaseAgent):
         try:
             response = self._call_llm(
                 selection, stream=False, with_tools=False, reasoning_enabled=False,
-                response_format={"type": "json_object"},
+                response_format={"type": "json_object"}, auxiliary=True,
             )
             content = response.choices[0].message.content or ""
             names = (self._extract_json_object(content) or {}).get("skills")
@@ -540,6 +564,12 @@ class LoopAgent(BaseAgent):
             "still working",
             "continuing",
             "in progress",
+            "我会继续",
+            "我将",
+            "接下来我会",
+            "i'll ",
+            "i will ",
+            "let me ",
         ]
         final_answer_markers = [
             "已整理完毕",
@@ -640,7 +670,12 @@ class LoopAgent(BaseAgent):
             logger.info("Termination decision skipped: no assistant content yet.")
             return False
 
-        history_str = json.dumps(history_messages, ensure_ascii=False, indent=2)
+        compact_history = [
+            {"role": message["role"], "content": str(message.get("content") or "")[:750]}
+            for message in (history_messages or [])[-8:]
+            if message.get("role") in {"assistant", "tool", "user"}
+        ]
+        history_str = json.dumps(compact_history, ensure_ascii=False, separators=(",", ":"))
 
         messages = [
             {
@@ -675,7 +710,8 @@ class LoopAgent(BaseAgent):
                 messages,
                 stream=False,
                 with_tools=False,
-                **self._root_reasoning_llm_kwargs(),
+                reasoning_enabled=False,
+                auxiliary=True,
             )
             decision = ""
             if hasattr(response, 'choices') and len(response.choices) > 0:
@@ -691,36 +727,52 @@ class LoopAgent(BaseAgent):
             logger.error(f"Error deciding termination: {e}")
             return True
         
+    @staticmethod
+    def _guide_tool_repair(messages, instruction):
+        if messages and messages[0]["role"] == "system":
+            messages[0]["content"] += "\n\n" + instruction
+        else:
+            messages.insert(0, {"role": "system", "content": instruction})
+
     def make_summary(self, query, system_instruction, history_messages=None):
-        summary_instruction = f"""Write the final answer using the user's query and the results already available.
-        Tool calls are disabled for this request. State what remains incomplete if the existing results are insufficient.
-        User Query: {query}
-        System information: {system_instruction}
-        """
-        if history_messages:
-            history_str = json.dumps(history_messages, ensure_ascii=False, indent=2)
-            summary_instruction += f"\n\nCollected Information:\n{history_str}"
-
-        messages = [
-            {"role": "system", "content": summary_instruction},
-            {"role": "user", "content": f"For user query: {query}\n\nPlease provide a comprehensive answer:"}
-
-        ]
+        summary_instruction = (
+            "Write the final answer using the observed results. Tool execution for this turn has ended. "
+            "State what has actually been completed and what is still incomplete. Report artifacts only "
+            "if they were created. Do not emit tool markup or promise to execute another command."
+        )
+        messages = [dict(message) for message in history_messages or ()]
+        if messages and messages[0]["role"] == "system":
+            messages[0]["content"] += "\n\n" + summary_instruction
+        else:
+            messages.insert(0, {"role": "system", "content": system_instruction + "\n\n" + summary_instruction})
+        if len(messages) == 1:
+            messages.append({"role": "user", "content": query})
 
         try:
             response = self._call_llm(
                 messages,
                 stream=True,
                 with_tools=False,
+                steering=True,
                 **self._root_reasoning_llm_kwargs(),
             )
             emotion_value = None
             pending_emotion_text = ""
             think_filter = ThinkStreamFilter()
+            summary_chunks: list[ChunkMessage] = []
+            attempted_tool = False
             for chunk in response:
+                if isinstance(chunk, SteeringUpdate):
+                    summary_chunks.clear()
+                    attempted_tool = False
+                    emotion_value, pending_emotion_text = None, ""
+                    think_filter = ThinkStreamFilter()
+                    yield from chunk.chunks(self.name)
+                    continue
                 if not chunk.choices:
                     continue
                 choice = chunk.choices[0]
+                attempted_tool |= choice.finish_reason == "tool_call_unavailable" or bool(choice.delta.tool_calls)
                 if hasattr(choice, "delta"):
                     reasoning = choice.delta.get("reasoning_content", "")
                     if reasoning and self._should_emit_reasoning_content():
@@ -745,7 +797,9 @@ class LoopAgent(BaseAgent):
                         continue
                     chunk_message = ChunkMessage(chunk_type="final_chunk", data_type="text", content=clean_content, time=str(datetime.datetime.now()), agent_name=self.name, emotion=emotion_value)
                     #logger.debug(f"Generated summary chunk: {chunk_message}")
-                    yield chunk_message
+                    summary_chunks.append(chunk_message)
+            if not attempted_tool:
+                yield from summary_chunks
             logger.info("Summary generation completed.")
         except Exception as e:
             logger.error(f"Error generating summary: {e}")
@@ -770,7 +824,19 @@ class LoopAgent(BaseAgent):
         citation_status = None
         collected_citations: List[Dict[str, Any]] = citation_source_links(citations_from_session_context(history), user_id=getattr(self, "user_id", ""))
 
-        system_instruction = self._get_context(query, use_emotion=self.use_emotion, language=self.language) 
+        system_instruction = self._get_context(query, use_emotion=self.use_emotion, language=self.language)
+        evidence_tools = set(self.args.get("_route_evidence") or [])
+        evidence_verified = not evidence_tools
+        evidence_attempted = False
+        evidence_retry = False
+        if evidence_tools:
+            system_instruction += (
+                "\n\nThis request requires a verified result. Use a suitable tool before making factual "
+                "claims or reporting completed work. Relevant tools: " + ", ".join(sorted(evidence_tools)) +
+                ". If the tools are deferred, discover the relevant tool first. Use results to support the answer."
+            )
+            evidence_missing = ("I couldn't verify the result with the available tools." if (self.language or "").lower().startswith("en")
+                                else "未能通过可用工具核实结果，当前没有可靠的查询或执行结果。")
         system_instruction += f"\n\n## Citation Rules\n{citation_prompt_instructions()}"
         if collected_citations:
             system_instruction += "\n\n## Session Sources\n" + format_kb_context([], collected_citations)
@@ -802,15 +868,35 @@ class LoopAgent(BaseAgent):
         if self.args.get("stop_after_live_task_queue"):
             stop_after_tool_call_names.add("live_task_queue")
         stop_after_tool_call = False
+        repair_rounds = DEFAULT_TOOL_REPAIR_ROUNDS if (
+            self._max_iterations == DEFAULT_TOOL_ITERATIONS
+            and not {"max_iteration", "max_iterations"}.intersection(self.args)
+        ) else 0
+        iteration_limit = self._max_iterations + repair_rounds
+        tool_process_failed = False
+        format_retried = False
+        tool_format_failed = False
 
         # Max iterations loop
-        for iteration in range(self._max_iterations):
-            logger.info(f"Iteration {iteration + 1}/{self._max_iterations}")
+        for iteration in range(iteration_limit):
+            if iteration >= self._max_iterations:
+                if not (tool_process_failed or tool_format_failed):
+                    break
+                if iteration == self._max_iterations:
+                    self._guide_tool_repair(messages, (
+                        "Finish the pending step by correcting the failed tool call using its latest error. "
+                        "Reuse completed work and existing files. Do not repeat successful actions. "
+                        "Verify the result before reporting completion."
+                    ))
+            tool_process_failed = False
+            tool_format_failed = False
+            logger.info("Iteration %s/%s%s", iteration + 1, self._max_iterations,
+                        " (repair)" if iteration >= self._max_iterations else "")
             iteration_started_at = time.monotonic()
             
             #logger.info(f"LoopAgent generate called with query: {messages}")
 
-            response = self._call_llm(messages, **self._root_reasoning_llm_kwargs())
+            response = self._call_llm(messages, steering=True, **self._root_reasoning_llm_kwargs())
             self.tool_calls = []
             full_response_content = ""
             full_reasoning_content = ""
@@ -824,10 +910,25 @@ class LoopAgent(BaseAgent):
             streamed_choice_count = 0
             content_chunk_count = 0
             tool_call_delta_count = 0
+            finish_reason = None
             first_stream_chunk_at: Optional[float] = None
             logger.info(f"LoopAgent received response: {response}")
             try:
                 for chunk in response:
+                    if isinstance(chunk, SteeringUpdate):
+                        if full_response_content and evidence_verified and not suppress_tool_iteration_text:
+                            self._persist_session_assistant_message(full_response_content, reasoning_content=full_reasoning_content)
+                        full_response_content = full_reasoning_content = pending_emotion_text = ""
+                        self.tool_calls = []
+                        emotion_value = None
+                        buffered_text_chunks.clear()
+                        finish_reason = None
+                        citation_text_filter = CitationTextStreamFilter()
+                        think_filter = ThinkStreamFilter()
+                        streamed_text_to_client = False
+                        query = chunk.messages[-1]["text"]
+                        yield from chunk.chunks(self.name)
+                        continue
                     chunk_usage = getattr(chunk, "usage", None)
                     if chunk_usage:
                         self._persist_session_usage(chunk_usage)
@@ -841,6 +942,7 @@ class LoopAgent(BaseAgent):
                         )
                     if not chunk.choices or len(chunk.choices) == 0:
                         continue
+                    finish_reason = chunk.choices[0].finish_reason or finish_reason
                     if hasattr(chunk.choices[0], 'delta'):
                         reasoning_delta = chunk.choices[0].delta.get("reasoning_content", "")
                         if reasoning_delta:
@@ -856,31 +958,19 @@ class LoopAgent(BaseAgent):
                                 )
                         if chunk.choices[0].delta.content:
                             content_chunk_count += 1
-                            content = chunk.choices[0].delta.get("content", "")
-                            content = content.replace('\\n', '\n')
-                            content = think_filter.feed(content)
-                            if not content:
-                                continue
-                            
-                            #logger.debug(f"Received chunk content: {chunk.choices[0]}")
-                            result = self._extract_emotion_from_stream(content, emotion_value, pending_emotion_text)
-                            emotion_value = result["emotion"]
-                            pending_emotion_text = result["pending_text"]
-                            if not result["emit"]:
-                                continue
-
-                            content_to_emit = citation_text_filter.feed(strip_think_content(result["content"]) or "")
-                            if not content_to_emit:
-                                continue
-
-                            #logger.debug(f"{content_to_emit}")
-                            full_response_content += content_to_emit
-                            chunk_message = ChunkMessage(chunk_type="final_chunk", data_type="text", content=content_to_emit, time=str(datetime.datetime.now()), agent_name=self.name, emotion=emotion_value)
-                            if suppress_tool_iteration_text:
-                                buffered_text_chunks.append(chunk_message)
-                            else:
-                                streamed_text_to_client = True
-                                yield chunk_message
+                            content = think_filter.feed(chunk.choices[0].delta.content.replace('\\n', '\n'))
+                            if content:
+                                result = self._extract_emotion_from_stream(content, emotion_value, pending_emotion_text)
+                                emotion_value = result["emotion"]
+                                pending_emotion_text = result["pending_text"]
+                                if result["emit"] and (content_to_emit := citation_text_filter.feed(strip_think_content(result["content"]) or "")):
+                                    full_response_content += content_to_emit
+                                    chunk_message = ChunkMessage(chunk_type="final_chunk", data_type="text", content=content_to_emit, time=str(datetime.datetime.now()), agent_name=self.name, emotion=emotion_value)
+                                    if suppress_tool_iteration_text or not evidence_verified:
+                                        buffered_text_chunks.append(chunk_message)
+                                    else:
+                                        streamed_text_to_client = True
+                                        yield chunk_message
 
                         # 处理工具调用
                         if chunk.choices[0].delta.tool_calls:
@@ -922,12 +1012,12 @@ class LoopAgent(BaseAgent):
                         ended_with_tool_calls = True
                         messages = self._add_assistant_message(
                             messages,
-                            content=full_response_content,
+                            content=full_response_content if evidence_verified else "",
                             tool_calls=self.tool_calls,
                             reasoning_content=full_reasoning_content,
                         )
                         self._persist_session_tool_calls(
-                            full_response_content,
+                            full_response_content if evidence_verified else "",
                             self.tool_calls,
                             reasoning_content=full_reasoning_content,
                         )
@@ -940,6 +1030,10 @@ class LoopAgent(BaseAgent):
                                 if emit_tool_intermediate:
                                     yield ChunkMessage(chunk_type="intermediate_chunk", data_type="tool_call", content=self._format_tool_call_trace(tool_name, tool_call), time=str(datetime.datetime.now()), agent_name=self.name)
                                 tool_result = self._execute_tool(tool_call)
+                                tool_process_failed |= tool_result.exit_code not in (None, 0) and not tool_result.timed_out
+                                if tool_name in evidence_tools:
+                                    evidence_attempted = True
+                                    evidence_verified |= tool_result.success
                                 if emit_tool_intermediate:
                                     logger.info(f"工具调用: {tool_call}, 工具结果: {tool_result}")
                                     yield ChunkMessage(chunk_type="intermediate_chunk", data_type="tool_result", content=self._format_tool_result_trace(tool_result), time=str(datetime.datetime.now()), agent_name=self.name)
@@ -947,14 +1041,7 @@ class LoopAgent(BaseAgent):
                                 if tool_name == "kb_search" and not tool_result.success:
                                     disabled = "disabled" in str(tool_result.error or "").lower()
                                     citation_status = {"state": "disabled" if disabled else "unavailable", "message": "知识库检索已关闭，请在智能体设置中启用知识库以生成引用。" if disabled else "知识库检索失败，未能获取引用来源。"}
-                                if tool_result.success:
-                                    collected_citations = merge_citations(
-                                        collected_citations,
-                                        extract_citations_from_tool_content(tool_result.content, tool_name=tool_name, tool_args=json.loads(tool_call["function"].get("arguments") or "{}"), user_id=getattr(self, "user_id", "")),
-                                    )
-                                tool_text = tool_result.model_text()
-                                if tool_result.success and collected_citations:
-                                    tool_text += "\n\n## Available Sources\n" + format_kb_context([], collected_citations)
+                                tool_text, collected_citations = self._tool_context(tool_call, tool_result, collected_citations)
                                 messages = self._add_tool_result(messages, tool_call_id=tool_call.get("id", ""), tool_name=tool_name, result=tool_text)
                                 if tool_result.success and tool_name in stop_after_tool_call_names:
                                     full_response_content = self._stop_after_tool_call_message(tool_name, tool_call, tool_result)
@@ -973,19 +1060,19 @@ class LoopAgent(BaseAgent):
                                     stop_after_tool_call = True
                                     break
                         break  # 工具调用完成后，结束当前生成循环，进入下一轮迭代
-                remaining_text = "" if stop_after_tool_call else citation_text_filter.finish()
+                remaining_text = "" if stop_after_tool_call or (self.tool_calls and evidence_tools) else citation_text_filter.finish()
                 if remaining_text:
                     remaining_text = strip_think_content(remaining_text) or ""
                 if remaining_text:
                     full_response_content += remaining_text
                     chunk_message = ChunkMessage(chunk_type="final_chunk", data_type="text", content=remaining_text, time=str(datetime.datetime.now()), agent_name=self.name, emotion=emotion_value)
-                    if suppress_tool_iteration_text:
+                    if suppress_tool_iteration_text or not evidence_verified:
                         buffered_text_chunks.append(chunk_message)
                     else:
                         streamed_text_to_client = True
                         yield chunk_message
 
-                if not self.tool_calls:
+                if not self.tool_calls and finish_reason not in {"invalid_tool_call", "tool_call_unavailable"}:
                     coerced_tool_call = self._coerce_plain_tool_call(full_response_content)
                     if coerced_tool_call:
                         logger.info("Coerced plain JSON content into tool call: %s", coerced_tool_call)
@@ -1010,6 +1097,10 @@ class LoopAgent(BaseAgent):
                             if emit_tool_intermediate:
                                 yield ChunkMessage(chunk_type="intermediate_chunk", data_type="tool_call", content=self._format_tool_call_trace(tool_name, tool_call), time=str(datetime.datetime.now()), agent_name=self.name)
                             tool_result = self._execute_tool(tool_call)
+                            tool_process_failed |= tool_result.exit_code not in (None, 0) and not tool_result.timed_out
+                            if tool_name in evidence_tools:
+                                evidence_attempted = True
+                                evidence_verified |= tool_result.success
                             if emit_tool_intermediate:
                                 logger.info(f"工具调用: {tool_call}, 工具结果: {tool_result}")
                                 yield ChunkMessage(chunk_type="intermediate_chunk", data_type="tool_result", content=self._format_tool_result_trace(tool_result), time=str(datetime.datetime.now()), agent_name=self.name)
@@ -1017,14 +1108,7 @@ class LoopAgent(BaseAgent):
                             if tool_name == "kb_search" and not tool_result.success:
                                 disabled = "disabled" in str(tool_result.error or "").lower()
                                 citation_status = {"state": "disabled" if disabled else "unavailable", "message": "知识库检索已关闭，请在智能体设置中启用知识库以生成引用。" if disabled else "知识库检索失败，未能获取引用来源。"}
-                            if tool_result.success:
-                                collected_citations = merge_citations(
-                                    collected_citations,
-                                    extract_citations_from_tool_content(tool_result.content, tool_name=tool_name, tool_args=json.loads(tool_call["function"].get("arguments") or "{}"), user_id=getattr(self, "user_id", "")),
-                                )
-                            tool_text = tool_result.model_text()
-                            if tool_result.success and collected_citations:
-                                tool_text += "\n\n## Available Sources\n" + format_kb_context([], collected_citations)
+                            tool_text, collected_citations = self._tool_context(tool_call, tool_result, collected_citations)
                             messages = self._add_tool_result(messages, tool_call_id=tool_call.get("id", ""), tool_name=tool_name, result=tool_text)
                             if tool_result.success and tool_name in stop_after_tool_call_names:
                                 full_response_content = self._stop_after_tool_call_message(tool_name, tool_call, tool_result)
@@ -1042,24 +1126,28 @@ class LoopAgent(BaseAgent):
                                 max_iterations_exhausted = False
                                 stop_after_tool_call = True
                                 break
-                if suppress_tool_iteration_text and not self.tool_calls:
+                if suppress_tool_iteration_text and evidence_verified and not self.tool_calls:
                     for buffered_chunk in buffered_text_chunks:
                         streamed_text_to_client = True
                         yield buffered_chunk
+            except ToolCallFormatError:
+                finish_reason = "invalid_tool_call"
             except Exception as e:
                 logger.error(f"Error processing response: {e}")
                 chunk_message = ChunkMessage(chunk_type="final_chunk", data_type="text", content=f"Error processing response: {str(e)}", time=str(datetime.datetime.now()), agent_name=self.name)
                 yield chunk_message
                 return
             finally:
-                if not self.tool_calls and not full_response_content and full_reasoning_content:
+                if (evidence_verified and finish_reason not in {"invalid_tool_call", "tool_call_unavailable"} and not self.tool_calls
+                        and not full_response_content and full_reasoning_content):
                     logger.info(
                         "No tool calls/content detected, appending reasoning-only assistant response reasoning_len=%s to messages for next iteration.",
                         len(full_reasoning_content),
                     )
                     messages.append({"role": "assistant", "content": "", "reasoning_content": full_reasoning_content})
                 # 没有工具调用时，将本轮助手回复追加到 messages，供下一轮迭代使用
-                if not self.tool_calls and full_response_content:
+                if (evidence_verified and finish_reason not in {"invalid_tool_call", "tool_call_unavailable"}
+                        and not self.tool_calls and full_response_content):
                     logger.info(f"No tool calls detected, appending assistant response \n{full_response_content} \nto messages for next iteration.")
                     assistant_message = {"role": "assistant", "content": full_response_content}
                     if full_reasoning_content:
@@ -1076,17 +1164,64 @@ class LoopAgent(BaseAgent):
                 tool_call_delta_count,
                 len(full_response_content),
             )
+            if finish_reason in {"invalid_tool_call", "tool_call_unavailable"}:
+                tool_format_failed = True
+                if finish_reason == "tool_call_unavailable" or format_retried or iteration + 1 == iteration_limit:
+                    break
+                format_retried = True
+                self._guide_tool_repair(messages, (
+                    "The previous response did not contain a valid tool call. Continue the pending step "
+                    "with one of the available tools and send its complete arguments through tool_calls. "
+                    "Do not write an invocation in the answer text."
+                ))
+                continue
+            if not evidence_verified and not self.tool_calls:
+                if not evidence_attempted and not evidence_retry and iteration + 1 < self._max_iterations:
+                    evidence_retry = True
+                    messages[0]["content"] += "\nUse a relevant tool now to verify the result before answering."
+                    continue
+                break
             if stop_after_tool_call:
                 break
-            if len(self.tool_calls)==0 and self.decide_termination(query, messages):
+            completed_answer = full_response_content and finish_reason == "stop" and (
+                self._infer_termination_status("", full_response_content) in {"final_answer", "need_user_input"}
+            )
+            if not self.tool_calls and (
+                completed_answer or (evidence_tools and full_response_content) or self.decide_termination(query, messages)
+            ):
+                if iteration + 1 < self._max_iterations:
+                    update = checkpoint(self)
+                    if update.messages:
+                        if full_response_content:
+                            self._persist_session_assistant_message(full_response_content, reasoning_content=full_reasoning_content)
+                        update.apply(messages)
+                        query = update.messages[-1]["text"]
+                        yield from update.chunks(self.name)
+                        continue
                 max_iterations_exhausted = False
                 break
             
-        if max_iterations_exhausted and ended_with_tool_calls:
+        if tool_format_failed or (max_iterations_exhausted and tool_process_failed):
+            full_response_content = (
+                "The pending tool step could not be completed. Any results already obtained are shown above."
+                if (self.language or "").lower().startswith("en")
+                else "还有工具步骤未执行成功，已获得的结果见上方。"
+            )
+            full_reasoning_content = ""
+            streamed_text_to_client = False
+        elif not evidence_verified:
+            full_response_content = evidence_missing
+            full_reasoning_content = ""
+            streamed_text_to_client = False
+        elif max_iterations_exhausted and ended_with_tool_calls:
             logger.info("LoopAgent exhausted max iterations after tool calls. Generating fallback summary.")
             summary_parts: list[str] = []
             for chunk in self.make_summary(query, system_instruction, history_messages=messages):
                 content = getattr(chunk, "content", None)
+                if chunk.data_type == "followup_turn":
+                    if summary_parts:
+                        self._persist_session_assistant_message("".join(summary_parts))
+                        summary_parts.clear()
                 if content and chunk.chunk_type == "final_chunk" and chunk.data_type == "text":
                     summary_parts.append(str(content))
                 streamed_text_to_client = True
@@ -1115,7 +1250,7 @@ class LoopAgent(BaseAgent):
                 time=str(datetime.datetime.now()),
                 agent_name=self.name,
             )
-        followup_questions = [] if stop_after_tool_call else self._generate_followup_questions(query, full_response_content, history=history)
+        followup_questions = [] if stop_after_tool_call or not evidence_verified or tool_format_failed or tool_process_failed else self._generate_followup_questions(query, full_response_content, history=history)
         if followup_questions:
             yield ChunkMessage(
                 chunk_type="final_chunk",

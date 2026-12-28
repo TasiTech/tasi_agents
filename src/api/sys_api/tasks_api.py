@@ -29,7 +29,7 @@ class CreateScheduledTaskRequest(BaseRequest):
     scheduleMonthDays: list[int] = Field(default_factory=list)
     agentName: str = "loop_agent"
     sessionId: str = ""
-    timezone: str = "Asia/Shanghai"
+    timezone: str = ""
     deliver: bool = True
     enabled: bool = True
     executionMode: str = "workspace"
@@ -64,6 +64,7 @@ class RunScheduledTaskRequest(BaseRequest):
 
 class ScheduledTasksResponse(BaseResponse):
     tasks: list[dict[str, Any]] = Field(default_factory=list)
+    default_timezone: str = "Asia/Shanghai"
 
 
 class ScheduledTaskResponse(BaseResponse):
@@ -258,7 +259,7 @@ async def list_tasks_api(user_id: str):
         service = CronServiceRegistry.get_service(normalized_user_id)
         tasks = [_job_to_task(job) for job in service.list_jobs()]
         tasks.sort(key=lambda task: str(task.get("nextRunAt") or task.get("createdAt") or ""), reverse=True)
-        return ScheduledTasksResponse(tasks=tasks, **_success("Success"))
+        return ScheduledTasksResponse(tasks=tasks, default_timezone=service.default_timezone, **_success("Success"))
     except HTTPException as e:
         raise e
     except Exception as e:
@@ -272,6 +273,7 @@ async def list_tasks_api(user_id: str):
 async def create_task_api(req: Annotated[CreateScheduledTaskRequest, "CreateScheduledTaskRequest description"]):
     try:
         user_id = _require_user_id(req.user_id)
+        service = CronServiceRegistry.get_service(user_id)
         schedule = _build_schedule(
             schedule_type=req.scheduleType,
             run_at=req.runAt,
@@ -280,9 +282,8 @@ async def create_task_api(req: Annotated[CreateScheduledTaskRequest, "CreateSche
             schedule_minute=req.scheduleMinute,
             schedule_weekdays=req.scheduleWeekdays,
             schedule_month_days=req.scheduleMonthDays,
-            timezone=req.timezone,
+            timezone=req.timezone or service.default_timezone,
         )
-        service = CronServiceRegistry.get_service(user_id)
         job = service.add_job(
             name=req.name.strip() or "Scheduled Task",
             message=req.prompt,

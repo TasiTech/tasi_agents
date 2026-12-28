@@ -1,6 +1,8 @@
 import base64
-from typing import Any, AsyncIterator, Optional, Dict, List, Union
-from pydantic import BaseModel, field_validator
+from typing import Annotated, Any, AsyncIterator, Optional, Dict, List, Union
+from pydantic import BaseModel, Field, field_validator
+
+AttachmentId = Annotated[str, Field(pattern=r"^[a-zA-Z0-9_-]{1,128}$")]
 
 class Message(BaseModel):
     text: Optional[str] = None
@@ -14,7 +16,7 @@ class AppRequestMessage(BaseModel):
     user_id: str = ""
     session_id: str = ""
     response_type: str = "text"
-    agent_name: str = ""
+    agent_name: str = "auto"
     queue_live_task: bool = False
     reasoning_enabled: Optional[bool] = None
     enable_reasoning: Optional[bool] = None
@@ -23,6 +25,7 @@ class AppRequestMessage(BaseModel):
     agent_args: Optional[Dict[str, Any]] = None
     message: Optional[Message] = None
     history: Optional[List[Dict[str, Any]]] = None  # For future use if needed
+    attachment_ids: List[AttachmentId] = Field(default_factory=list, max_length=64)
 
     def merged_agent_args(self) -> Dict[str, Any]:
         args = dict(self.agent_args or {})

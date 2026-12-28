@@ -11,6 +11,7 @@ interface Props { api: ApiClient; userId: string; tr: TranslateFn }
 const formatBytes = (size: number): string => size >= 1024 ** 3 ? `${(size / 1024 ** 3).toFixed(2)} GB` : `${(size / 1024 ** 2).toFixed(1)} MB`;
 const imageReference = /^[a-z0-9]+(?:[._/-][a-z0-9]+)*(?::[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})?$/;
 const imageLabel = (image: SandboxImage): string => image.tags.join(", ") || image.id;
+const sandboxTabs = ["execution", "runtime", "images", "instances"];
 
 function sandboxError(error: unknown): string {
   const message = error instanceof Error ? error.message : String(error);
@@ -25,6 +26,20 @@ function sandboxError(error: unknown): string {
 }
 
 export default function SandboxPage({ api, userId, tr }: Props): JSX.Element {
+  const tabKey = `tasi_webui_sandbox_tab:${userId}`;
+  const [tab, setTab] = useState(() => {
+    try {
+      const saved = sessionStorage.getItem(tabKey);
+      return sandboxTabs.find(key => key === saved) || "execution";
+    } catch {
+      return "execution";
+    }
+  });
+  const changeTab = (next: string): void => {
+    if (!sandboxTabs.includes(next)) return;
+    setTab(next);
+    try { sessionStorage.setItem(tabKey, next); } catch { /* Tab selection still works. */ }
+  };
   const [status, setStatus] = useState<SandboxStatus>();
   const [error, setError] = useState("");
   const [retry, setRetry] = useState(0);
@@ -42,14 +57,16 @@ export default function SandboxPage({ api, userId, tr }: Props): JSX.Element {
   if (error) return <Alert showIcon type="error" message={error}
     action={<Button onClick={() => setRetry(n => n + 1)}>{tr("Retry", "重试")}</Button>} />;
   if (!status) return <Card loading />;
-  if (sandboxPolicy(status).mode === "vm") return <VmSandboxPage api={api} tr={tr} initial={status} onModeChange={setStatus} />;
-  return <ClassicSandboxPage api={api} userId={userId} tr={tr} initial={status} onModeChange={setStatus} />;
+  if (sandboxPolicy(status).mode === "vm") return <VmSandboxPage api={api} tr={tr} initial={status}
+    onModeChange={setStatus} tab={tab} onTabChange={changeTab} />;
+  return <ClassicSandboxPage api={api} userId={userId} tr={tr} initial={status} onModeChange={setStatus}
+    tab={tab} onTabChange={changeTab} />;
 }
 
-function ClassicSandboxPage({ api, userId, tr, initial, onModeChange }: Props & {
+function ClassicSandboxPage({ api, userId, tr, initial, onModeChange, tab, onTabChange }: Props & {
   initial: SandboxStatus; onModeChange: (next: SandboxStatus) => void;
+  tab: string; onTabChange: (tab: string) => void;
 }): JSX.Element {
-  const [activeTab, setActiveTab] = useState("execution");
   const [form] = Form.useForm<SandboxSettings>();
   const mode = Form.useWatch("mode", form);
   const [status, setStatus] = useState(initial);
@@ -110,7 +127,7 @@ function ClassicSandboxPage({ api, userId, tr, initial, onModeChange }: Props & 
     try {
       const { image } = await api.saveSandboxImage(saveTarget.id, reference.trim(), saveTarget.workspace_id);
       setSaveTarget(undefined);
-      setActiveTab("images");
+      onTabChange("images");
       setImages((previous) => [image, ...previous.filter((item) => item.id !== image.id)]);
       setNotice(<Space wrap>{tr("Image saved", "镜像已保存")} · {imageLabel(image)} {exportButton(image)}</Space>);
       await refresh();
@@ -209,7 +226,7 @@ function ClassicSandboxPage({ api, userId, tr, initial, onModeChange }: Props & 
         { title: tr("Source", "来源"), key: "source", render: (_, image) => image.source === "snapshot" ? tr("Saved instance", "实例保存") : tr("Upload", "上传") },
         { title: tr("Actions", "操作"), key: "actions", render: (_, image) => <Space><Button size="small" disabled={busy} onClick={() => {
           form.setFieldValue("image", image.id);
-          setActiveTab("execution");
+          onTabChange("execution");
         }}>{tr("Select", "选用")}</Button>
           {exportButton(image)}
           <Popconfirm title={tr("Delete this image? Images used by containers cannot be deleted.", "删除此镜像？正在被容器使用的镜像无法删除。")}
@@ -259,7 +276,7 @@ function ClassicSandboxPage({ api, userId, tr, initial, onModeChange }: Props & 
   return <Flex vertical gap={12}>
     {error && !saveTarget && <Alert type="error" showIcon message={error} />}
     {notice && <Alert type="success" showIcon message={notice} />}
-    <Tabs activeKey={activeTab} onChange={setActiveTab} items={[
+    <Tabs activeKey={tab} onChange={onTabChange} items={[
       {
         key: "execution",
         label: tr("Execution sandbox", "执行沙箱"),

@@ -7,6 +7,21 @@ class AudioConversionError(ValueError):
     pass
 
 
+def strip_wav_header(audio_bytes: bytes) -> bytes:
+    if len(audio_bytes) < 44 or audio_bytes[:4] != b"RIFF" or audio_bytes[8:12] != b"WAVE":
+        return audio_bytes
+
+    index = 12
+    while index + 8 <= len(audio_bytes):
+        chunk_id = audio_bytes[index : index + 4]
+        chunk_size = int.from_bytes(audio_bytes[index + 4 : index + 8], "little")
+        data_start = index + 8
+        if chunk_id == b"data":
+            return audio_bytes[data_start : data_start + chunk_size]
+        index = data_start + chunk_size + (chunk_size % 2)
+    return audio_bytes[44:]
+
+
 @dataclass(frozen=True)
 class AudioFormat:
     kind: str

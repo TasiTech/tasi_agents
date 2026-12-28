@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import {
   Alert,
@@ -40,22 +40,23 @@ import {
   UserOutlined,
 } from "@ant-design/icons";
 import { ApiClient, type ConversationProject } from "./api/client";
-import AgentsPage from "./pages/AgentsPage";
-import ChatPage from "./pages/ChatPage";
-import DocumentsPage from "./pages/DocumentsPage";
-import DocsPage from "./pages/DocsPage";
-import HistoryPage from "./pages/HistoryPage";
-import ProjectsPage from "./pages/ProjectsPage";
-import KnowledgeBasePage from "./pages/KnowledgeBasePage";
-import SettingsPage from "./pages/SettingsPage";
-import TasksPage from "./pages/TasksPage";
-import WorkflowsPage from "./pages/WorkflowsPage";
-import SandboxPage from "./pages/SandboxPage";
-import AuditPage from "./pages/AuditPage";
-import TeamsPage from "./pages/TeamsPage";
 import { applyThemeConfig, getThemePalette } from "./theme";
 import type { AuthUser, HistoryRecord, UiLanguage, UserRole } from "./types";
-import { loadRememberedUsername, requestPasswordSave, storeRememberedUsername } from "./utils/rememberLogin";
+import { loadRememberedUsername, readSavedPassword, requestPasswordSave, storeRememberedUsername } from "./utils/rememberLogin";
+
+const AgentsPage = lazy(() => import("./pages/AgentsPage"));
+const ChatPage = lazy(() => import("./pages/ChatPage"));
+const DocumentsPage = lazy(() => import("./pages/DocumentsPage"));
+const DocsPage = lazy(() => import("./pages/DocsPage"));
+const HistoryPage = lazy(() => import("./pages/HistoryPage"));
+const ProjectsPage = lazy(() => import("./pages/ProjectsPage"));
+const KnowledgeBasePage = lazy(() => import("./pages/KnowledgeBasePage"));
+const SettingsPage = lazy(() => import("./pages/SettingsPage"));
+const TasksPage = lazy(() => import("./pages/TasksPage"));
+const WorkflowsPage = lazy(() => import("./pages/WorkflowsPage"));
+const SandboxPage = lazy(() => import("./pages/SandboxPage"));
+const AuditPage = lazy(() => import("./pages/AuditPage"));
+const TeamsPage = lazy(() => import("./pages/TeamsPage"));
 
 type PageKey = "Chat" | "Projects" | "History" | "Tasks" | "Knowledge Base" | "Agents" | "Workflows" | "MCPs" | "Skills" | "Docs" | "Settings" | "Sandbox" | "Audit" | "Teams";
 type KnowledgeTab = "documents" | "knowledge";
@@ -75,10 +76,17 @@ interface BrandConfig {
   taglineEn: string;
 }
 
+declare global {
+  interface Window {
+    tasiBrandRequest?: Promise<Record<string, unknown> | null>;
+  }
+}
+
 const LOCAL_KEY = "tasi_webui_connection";
 const AUTH_KEY = "tasi_webui_auth";
 const LANGUAGE_KEY = "tasi_webui_language";
 const BRAND_KEY = "tasi_webui_brand";
+const PAGE_KEY = "tasi_webui_page";
 const { Content, Sider } = Layout;
 const { Text, Title } = Typography;
 
@@ -135,17 +143,16 @@ function loadBrand(): BrandConfig {
 }
 
 function saveBrand(brand: BrandConfig): void {
-  localStorage.setItem(
-    BRAND_KEY,
-    JSON.stringify({
+  try {
+    localStorage.setItem(BRAND_KEY, JSON.stringify({
       name: brand.name,
       short_name: brand.shortName,
       logo_text: brand.logoText,
       logo_url: brand.logoUrl,
       tagline_zh: brand.taglineZh,
       tagline_en: brand.taglineEn,
-    }),
-  );
+    }));
+  } catch { /* A large logo or blocked storage should not prevent showing the brand. */ }
 }
 
 function BrandLogo({ brand, className = "" }: { brand: BrandConfig; className?: string }): JSX.Element {
@@ -316,6 +323,27 @@ const PAGE_META: Record<
 };
 
 const NAV_ITEMS: PageKey[] = ["Chat", "Projects", "History", "Tasks", "Knowledge Base", "Agents", "Workflows", "MCPs", "Skills", "Teams", "Sandbox", "Audit", "Docs", "Settings"];
+
+function loadPage(user: AuthUser): PageKey {
+  try {
+    const saved = sessionStorage.getItem(`${PAGE_KEY}:${user.user_id}`);
+    const page = NAV_ITEMS.find(item => item === saved);
+    if (page && (page !== "Sandbox" || user.role === "admin")) return page;
+  } catch {
+    // Navigation still works when browser storage is unavailable.
+  }
+  return "Chat";
+}
+
+function savePage(userId: string, page?: PageKey): void {
+  try {
+    const key = `${PAGE_KEY}:${userId}`;
+    if (page) sessionStorage.setItem(key, page);
+    else sessionStorage.removeItem(key);
+  } catch {
+    // Page restoration is optional.
+  }
+}
 const NAV_ICON: Record<PageKey, ReactNode> = {
   Chat: <MessageOutlined />,
   Projects: <FolderOutlined />,
@@ -410,12 +438,31 @@ function AuthPage({
   const [password, setPassword] = useState("");
   const usernameInput = useRef<InputRef>(null);
   const passwordInput = useRef<InputRef>(null);
+  const passwordLookup = useRef<AbortController>();
+  const restoredFor = useRef("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [activeHomeNav, setActiveHomeNav] = useState("agents");
 
+  useEffect(() => {
+    if (mode !== "login" || !rememberLogin) return;
+    const remembered = loadRememberedUsername();
+    if (!remembered) return;
+    const lookup = new AbortController();
+    passwordLookup.current = lookup;
+    void readSavedPassword(remembered, lookup.signal).then(saved => {
+      if (!saved || lookup.signal.aborted || loadRememberedUsername() !== remembered ||
+          usernameInput.current?.input?.value.trim() !== remembered || passwordInput.current?.input?.value) return;
+      restoredFor.current = remembered;
+      setPassword(saved);
+    });
+    return () => passwordLookup.current?.abort();
+  }, [mode, rememberLogin]);
+
   const switchMode = (nextMode: "login" | "register"): void => {
     if (mode === nextMode || busy) return;
+    passwordLookup.current?.abort();
+    restoredFor.current = "";
     setMode(nextMode);
     setError("");
     setPassword("");
@@ -430,10 +477,17 @@ function AuthPage({
 
   const submit = async (): Promise<void> => {
     if (busy) return;
+    passwordLookup.current?.abort();
     // Password managers can populate the inputs without firing React's change handler.
     const nextUsername = (usernameInput.current?.input?.value ?? username).trim();
-    const nextPassword = passwordInput.current?.input?.value ?? password;
-    if (!nextUsername || !nextPassword) {
+    let nextPassword = passwordInput.current?.input?.value ?? password;
+    const canRestore = mode === "login" && rememberLogin && nextUsername === loadRememberedUsername();
+    if (restoredFor.current && nextUsername !== restoredFor.current && nextPassword === password) {
+      nextPassword = "";
+      restoredFor.current = "";
+      setPassword("");
+    }
+    if (!nextUsername || (!nextPassword && !canRestore)) {
       setError(tr("Username and password are required.", "请输入用户名和密码。"));
       return;
     }
@@ -442,6 +496,20 @@ function AuthPage({
     setBusy(true);
     setError("");
     try {
+      if (!nextPassword) {
+        const lookup = new AbortController();
+        passwordLookup.current = lookup;
+        nextPassword = await readSavedPassword(nextUsername, lookup.signal, "optional");
+        if (lookup.signal.aborted) return;
+        // Native autofill can complete while the credential picker is active.
+        nextPassword ||= passwordInput.current?.input?.value ?? "";
+        if (!nextPassword || usernameInput.current?.input?.value.trim() !== nextUsername) {
+          setError(tr("Username and password are required.", "请输入用户名和密码。"));
+          return;
+        }
+        restoredFor.current = nextUsername;
+        setPassword(nextPassword);
+      }
       const result = mode === "login" ? await api.loginUser(nextUsername, nextPassword) : await api.registerUser(nextUsername, nextPassword, phone.trim());
       if (result.result_code !== 0) {
         throw new Error(result.result_message || tr("Authentication failed", "认证失败"));
@@ -459,7 +527,21 @@ function AuthPage({
       }
       onAuthenticated(user);
     } catch (e) {
-      setError(String(e));
+      const message = e instanceof Error ? e.message : "";
+      if (e instanceof TypeError || /^HTTP 5\d\d\b/.test(message)) {
+        setError(tr("The service is temporarily unavailable. Please try again shortly.", "登录服务暂不可用，请稍后重试。"));
+      } else if (mode === "login" && /^HTTP 401\b/.test(message)) {
+        if (restoredFor.current === nextUsername) {
+          restoredFor.current = "";
+          setPassword("");
+        }
+        setError(tr("Incorrect username or password.", "用户名或密码不正确。"));
+      } else if (/^HTTP 429\b/.test(message)) {
+        setError(tr("Too many attempts. Please try again shortly.", "尝试次数过多，请稍后重试。"));
+      } else {
+        setError(mode === "login" ? tr("Could not sign in. Please try again.", "登录失败，请重试。")
+          : tr("Could not register. Check the information and try again.", "注册失败，请核对填写的信息后重试。"));
+      }
     } finally {
       setBusy(false);
     }
@@ -547,7 +629,15 @@ function AuthPage({
             />
             <Form className="auth-form-v2" layout="vertical" method="post" name={`tasi-${mode}`} onFinish={() => void submit()}>
               <Form.Item label={tr("Username", "用户名")} htmlFor="auth-username" required>
-                <Input ref={usernameInput} id="auth-username" name={mode === "login" ? "username" : "register_username"} prefix={<UserOutlined />} placeholder={tr("Enter your username", "请输入用户名")} size="large" value={username} autoComplete="username" onChange={(e) => setUsername(e.target.value)} />
+                <Input ref={usernameInput} id="auth-username" name={mode === "login" ? "username" : "register_username"} prefix={<UserOutlined />} placeholder={tr("Enter your username", "请输入用户名")} size="large" value={username} autoComplete="username" onChange={(event) => {
+                  passwordLookup.current?.abort();
+                  const next = event.target.value;
+                  if (restoredFor.current && next.trim() !== restoredFor.current) {
+                    restoredFor.current = "";
+                    setPassword("");
+                  }
+                  setUsername(next);
+                }} />
               </Form.Item>
               {mode === "register" && (
                 <Form.Item label={tr("Phone", "手机号")} htmlFor="auth-phone">
@@ -564,7 +654,11 @@ function AuthPage({
                   size="large"
                   value={password}
                   autoComplete={mode === "login" ? "current-password" : "new-password"}
-                  onChange={(e) => setPassword(e.target.value)}
+                  onChange={(event) => {
+                    passwordLookup.current?.abort();
+                    restoredFor.current = "";
+                    setPassword(event.target.value);
+                  }}
                 />
               </Form.Item>
               {mode === "login" && (
@@ -576,12 +670,14 @@ function AuthPage({
                       setUsername(usernameInput.current?.input?.value ?? username);
                       setPassword(passwordInput.current?.input?.value ?? password);
                       setRememberLogin(event.target.checked);
-                      if (!event.target.checked) storeRememberedUsername("");
+                      if (!event.target.checked) {
+                        passwordLookup.current?.abort();
+                        storeRememberedUsername("");
+                      }
                     }}
                   >
                     {tr("Remember username and password", "记住用户名和密码")}
                   </Checkbox>
-                  {rememberLogin && <Text type="secondary">{tr("Your browser saves the password", "密码由浏览器保存")}</Text>}
                 </div>
               )}
               <Button className="auth-submit-button" type="primary" size="large" htmlType="submit" loading={busy} block>
@@ -594,17 +690,6 @@ function AuthPage({
                 {mode === "login" ? tr("Create one", "立即注册") : tr("Sign in", "去登录")}
               </Button>
             </div>
-            {mode === "register" && (
-              <Alert
-                className="auth-register-note"
-                type="info"
-                showIcon
-                message={tr(
-                  "The first user becomes admin. Other users can register only after an admin adds their phone.",
-                  "第一个注册用户会成为管理员。其他用户必须由管理员先添加手机号后才能注册。",
-                )}
-              />
-            )}
             {error && <Alert className="auth-error" type="error" showIcon message={error} />}
           </section>
           </div>
@@ -637,15 +722,18 @@ function AuthPage({
 }
 
 export default function App(): JSX.Element {
-  const [page, setPage] = useState<PageKey>("Chat");
+  const [selectedPage, setPage] = useState<PageKey>("Chat");
   const [language, setLanguage] = useState<UiLanguage>(() => (localStorage.getItem(LANGUAGE_KEY) === "en" ? "en" : "zh"));
   const [sidebarCollapsed, setSidebarCollapsed] = useState(() => localStorage.getItem("tasi_webui_sidebar_collapsed") === "1");
   const [narrowViewport, setNarrowViewport] = useState(false);
   const [connection, setConnection] = useState<ConnectionState>(() => loadConnection());
   const [auth, setAuth] = useState<AuthUser | null>(null);
+  const page = selectedPage === "Sandbox" && auth?.role !== "admin" ? "Chat" : selectedPage;
+  const [chatOpened, setChatOpened] = useState(false);
   const [sessionReady, setSessionReady] = useState(false);
   const [themeConfig, setThemeConfig] = useState<Record<string, unknown> | null>(null);
   const [brandConfig, setBrandConfig] = useState<BrandConfig>(() => loadBrand());
+  const [brandReady, setBrandReady] = useState(false);
   const [openedChatSession, setOpenedChatSession] = useState<{ id: string; nonce: number; records?: HistoryRecord[]; fresh?: boolean } | null>(null);
   const [projectDirectory, setProjectDirectory] = useState<{ userId: string; items: ConversationProject[]; error?: string }>();
   const [projectRevision, setProjectRevision] = useState(0);
@@ -660,16 +748,26 @@ export default function App(): JSX.Element {
   const antdConfig = useMemo(() => makeAntDesignTheme(themeConfig), [themeConfig]);
   const currentPage = PAGE_META[page];
   const effectiveSidebarCollapsed = sidebarCollapsed || narrowViewport;
-  const tr = (en: string, zh: string): string => (language === "zh" ? zh : en);
+  const tr = useCallback((en: string, zh: string): string => language === "zh" ? zh : en, [language]);
+  const pageLoading = <div className="tool-empty" role="status">{tr("Loading…", "加载中…")}</div>;
   const projectOwner = auth?.user_id;
+  const needsProjects = page === "Chat" || page === "Projects" || page === "History";
   const directory = projectDirectory?.userId === projectOwner ? projectDirectory : undefined;
   const projects = directory?.items ?? [];
+
+  useEffect(() => {
+    if (auth && page === "Skills") {
+      // Start reading the catalog while React downloads the skills page.
+      void api.getSkills(connection.userId).catch(() => undefined);
+    }
+  }, [api, auth, page, connection.userId]);
 
   useEffect(() => {
     if (!projectOwner) {
       setProjectDirectory(undefined);
       return;
     }
+    if (!needsProjects) return;
     let active = true;
     void api.listProjects().then(({ projects: items }) => {
       if (active) setProjectDirectory({ userId: projectOwner, items: items || [] });
@@ -677,20 +775,35 @@ export default function App(): JSX.Element {
       if (active) setProjectDirectory({ userId: projectOwner, items: [], error: String(err) });
     });
     return () => { active = false; };
-  }, [api, projectOwner, projectRevision]);
+  }, [api, projectOwner, needsProjects, projectRevision]);
 
   useEffect(() => {
     let cancelled = false;
-    const clearAuth = (): void => { saveAuth(null); setAuth(null); };
+    const clearAuth = (): void => { saveAuth(null); setAuth(null); setChatOpened(false); };
     window.addEventListener("tasi:unauthorized", clearAuth);
     void api.getSession().then(({ user }) => {
       if (!cancelled) {
+        setPage(loadPage(user));
         setAuth(user);
         setConnection((current) => ({ ...current, userId: user.user_id }));
       }
     }).catch(() => { if (!cancelled) clearAuth(); }).finally(() => { if (!cancelled) setSessionReady(true); });
     return () => { cancelled = true; window.removeEventListener("tasi:unauthorized", clearAuth); };
   }, [api]);
+
+  useEffect(() => {
+    let active = true;
+    void (window.tasiBrandRequest ?? Promise.resolve(null)).then(brand => {
+      if (!active) return;
+      if (brand) {
+        const next = normalizeBrandConfig(brand);
+        saveBrand(next);
+        setBrandConfig(next);
+      }
+      setBrandReady(true);
+    });
+    return () => { active = false; };
+  }, []);
 
   const changeLanguage = (next: UiLanguage): void => {
     localStorage.setItem(LANGUAGE_KEY, next);
@@ -709,10 +822,7 @@ export default function App(): JSX.Element {
       .then((result) => {
         if (!cancelled) {
           const nextTheme = (result.settings?.theme ?? null) as Record<string, unknown> | null;
-          const nextBrand = normalizeBrandConfig(result.settings?.brand);
           setThemeConfig(nextTheme);
-          setBrandConfig(nextBrand);
-          saveBrand(nextBrand);
           applyThemeConfig(nextTheme);
         }
       })
@@ -734,8 +844,12 @@ export default function App(): JSX.Element {
   }, [auth, connection.userId]);
 
   useEffect(() => {
-    document.title = brandConfig.name;
-  }, [brandConfig.name]);
+    if (brandReady && document.title !== brandConfig.name) document.title = brandConfig.name;
+  }, [brandConfig.name, brandReady]);
+
+  useEffect(() => {
+    if (auth && page === "Chat") setChatOpened(true);
+  }, [auth, page]);
 
   const handleAuthenticated = (user: AuthUser): void => {
     const nextConnection = { ...connection, userId: user.user_id };
@@ -743,7 +857,7 @@ export default function App(): JSX.Element {
     saveConnection(nextConnection);
     setAuth(user);
     setConnection(nextConnection);
-    setPage("Chat");
+    setPage(loadPage(user));
   };
 
   const logout = async (): Promise<void> => {
@@ -754,7 +868,9 @@ export default function App(): JSX.Element {
       return;
     }
     saveAuth(null);
+    if (auth) savePage(auth.user_id);
     setAuth(null);
+    setChatOpened(false);
     setOpenedChatSession(null);
     setOpenedChatAgent(null);
     setPage("Chat");
@@ -777,14 +893,19 @@ export default function App(): JSX.Element {
     setTimeout(() => setSavedTip(""), 2000);
   };
 
+  const navigate = (next: PageKey): void => {
+    if (auth) savePage(auth.user_id, next);
+    setPage(next);
+  };
+
   const openHistorySession = (sessionId: string, records: HistoryRecord[] = [], fresh = false): void => {
     setOpenedChatSession({ id: sessionId, records, fresh, nonce: Date.now() });
-    setPage("Chat");
+    navigate("Chat");
   };
 
   const openAgentChat = (agentName: string): void => {
     setOpenedChatAgent({ name: agentName, nonce: Date.now() });
-    setPage("Chat");
+    navigate("Chat");
   };
 
   const menuItems = useMemo<MenuProps["items"]>(
@@ -798,7 +919,7 @@ export default function App(): JSX.Element {
     [language, auth?.role],
   );
 
-  if (!sessionReady) {
+  if (!sessionReady || !brandReady) {
     return <div role="status">{tr("Loading…", "加载中…")}</div>;
   }
 
@@ -869,7 +990,7 @@ export default function App(): JSX.Element {
             mode="inline"
             selectedKeys={[page]}
             items={menuItems}
-            onClick={({ key }) => setPage(key as PageKey)}
+            onClick={({ key }) => navigate(key as PageKey)}
           />
         </div>
         <div className="workspace-sidebar-footer">
@@ -913,23 +1034,27 @@ export default function App(): JSX.Element {
                 : currentPage.subtitle[language]}</p></div>
             </header>
           )}
-          <div className="workspace-chat-slot" hidden={page !== "Chat"}>
-            <ChatPage
-              api={api}
-              userId={connection.userId}
-              active={page === "Chat"}
-              openedSession={openedChatSession}
-              projects={projects}
-              openAgent={openedChatAgent}
-              tr={tr}
-            />
-          </div>
+          {(page === "Chat" || chatOpened) && <div className="workspace-chat-slot" hidden={page !== "Chat"}>
+            <Suspense fallback={pageLoading}>
+              <ChatPage
+                key={connection.userId}
+                api={api}
+                userId={connection.userId}
+                active={page === "Chat"}
+                openedSession={openedChatSession}
+                projects={projects}
+                openAgent={openedChatAgent}
+                tr={tr}
+              />
+            </Suspense>
+          </div>}
+          <Suspense fallback={pageLoading}>
           {page === "Projects" && <ProjectsPage api={api} userId={connection.userId} projects={projects}
             loading={!directory} projectError={directory?.error || ""} onProjectsChange={() => setProjectRevision((value) => value + 1)}
             onOpenSession={openHistorySession} tr={tr} />}
           {page === "History" && <HistoryPage api={api} userId={connection.userId} projects={projects} onOpenSession={openHistorySession} tr={tr} />}
           {page === "Tasks" && <TasksPage api={api} userId={connection.userId} tr={tr} />}
-          {page === "Sandbox" && auth?.role === "admin" && <SandboxPage api={api} userId={connection.userId} tr={tr} />}
+          {page === "Sandbox" && auth?.role === "admin" && <SandboxPage key={connection.userId} api={api} userId={connection.userId} tr={tr} />}
           {page === "Audit" && <AuditPage key={auth.user_id} api={api} admin={auth.role === "admin"} tr={tr} />}
           {page === "Teams" && auth && <TeamsPage key={auth.user_id} api={api} userId={auth.user_id} tr={tr} />}
           {page === "Knowledge Base" && (
@@ -960,10 +1085,10 @@ export default function App(): JSX.Element {
               )}
             </div>
           )}
-          {page === "Agents" && <AgentsPage api={api} userId={connection.userId} tr={tr} onOpenAgent={openAgentChat} />}
+          {page === "Agents" && <AgentsPage key={connection.userId} api={api} userId={connection.userId} tr={tr} onOpenAgent={openAgentChat} />}
           {page === "Workflows" && <WorkflowsPage api={api} userId={connection.userId} tr={tr} />}
-          {page === "MCPs" && <AgentsPage api={api} userId={connection.userId} fixedTab="mcps" tr={tr} />}
-          {page === "Skills" && <AgentsPage api={api} userId={connection.userId} fixedTab="skills" tr={tr} />}
+          {page === "MCPs" && <AgentsPage key={connection.userId} api={api} userId={connection.userId} fixedTab="mcps" tr={tr} />}
+          {page === "Skills" && <AgentsPage key={connection.userId} api={api} userId={connection.userId} fixedTab="skills" tr={tr} />}
           {page === "Docs" && <DocsPage language={language} tr={tr} />}
           {page === "Settings" && (
             <SettingsPage
@@ -981,6 +1106,7 @@ export default function App(): JSX.Element {
               tr={tr}
             />
           )}
+          </Suspense>
         </section>
       </Content>
       </Layout>

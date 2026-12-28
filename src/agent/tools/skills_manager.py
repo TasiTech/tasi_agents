@@ -22,6 +22,7 @@ from src.common.log import logger
 from src.agent.tools.skill_tool import SkillTool
 from src.agent.tools.workspace_paths import (
     get_builtin_resource_path,
+    get_user_skills_path,
     is_within_directory,
     normalize_user_id,
     sync_user_resource_dir,
@@ -43,13 +44,19 @@ class SkillsManager:
             logger.debug("Cannot instantiate class %s without arguments", cls)
             return None
 
-    def __init__(self, skills_path: Optional[str] = None, user_id: Optional[str] = None):
+    def __init__(
+        self,
+        skills_path: Optional[str] = None,
+        user_id: Optional[str] = None,
+        *,
+        catalog_only: bool = False,
+    ):
         """
         Initialize SkillsManager.
 
         Args:
-            skills_path: Path to the skills configuration file.
-                         If None, defaults to config/skills_config.json in the project root.
+            skills_path: Directory for bundled skills. Defaults to resource/skills.
+            catalog_only: Read the catalog without provisioning resources or preparing runtime instructions.
         """
         self.user_id = normalize_user_id(user_id)
         if skills_path:
@@ -57,13 +64,16 @@ class SkillsManager:
         else:
             self.default_skills_path = get_builtin_resource_path("skills")
 
-        self.workspace_skills_path = sync_user_resource_dir(self.user_id, "skills")
+        if catalog_only:
+            self.workspace_skills_path = get_user_skills_path(self.user_id)
+        else:
+            self.workspace_skills_path = sync_user_resource_dir(self.user_id, "skills")
         self.skill_roots: List[Path] = []
         if self.workspace_skills_path is not None:
             self.skill_roots.append(self.workspace_skills_path)
         self.skill_roots.append(self.default_skills_path)
 
-        self.skill_tools: List[SkillTool] = self.load_skills()
+        self.skill_tools: List[SkillTool] = self.load_skills(catalog_only=catalog_only)
 
     @staticmethod
     def _dedupe_strings(values: List[str]) -> List[str]:
@@ -143,19 +153,23 @@ class SkillsManager:
         raise ValueError(f"Unsupported archive format: {archive_path.name}")
 
     @staticmethod
-    def _collect_skill_directories(extract_root: Path) -> List[Path]:
-        skill_dirs: List[Path] = []
+    def _collect_skill_directories(extract_root: Path, *, canonical_only: bool = False) -> List[Path]:
         root = extract_root.resolve()
-        for candidate in extract_root.rglob("*.md"):
-            if candidate.name.lower() != "skill.md" or candidate.is_symlink() or not candidate.is_file():
-                continue
-            if candidate.stat().st_nlink != 1 or candidate.resolve() != root / candidate.relative_to(extract_root):
-                continue
-            skill_dirs.append(candidate.parent.resolve())
-
-        # dedupe and keep deterministic order
-        unique_dirs = sorted({str(path): path for path in skill_dirs}.values(), key=lambda p: str(p))
-        return unique_dirs
+        skill_dirs: set[Path] = set()
+        for directory, directories, files in root.walk():
+            if os.name == "nt":
+                directories[:] = [name for name in directories if not (directory / name).is_junction()]
+            for name in files:
+                if (name != "SKILL.md" if canonical_only else name.lower() != "skill.md"):
+                    continue
+                candidate = directory / name
+                try:
+                    manifest_stat = candidate.lstat()
+                except FileNotFoundError:
+                    continue
+                if stat.S_ISREG(manifest_stat.st_mode) and manifest_stat.st_nlink == 1:
+                    skill_dirs.add(directory)
+        return sorted(skill_dirs, key=str)
 
     @staticmethod
     def _normalize_skill_manifest_name(skill_dir: Path) -> None:
@@ -553,7 +567,9 @@ class SkillsManager:
         """Compatibility alias used by older callers."""
         return self.workspace_skills_path or self.default_skills_path
 
-    def _load_skills_from_root(self, skills_root: Path, skip_names: Optional[set[str]] = None) -> List[SkillTool]:
+    def _load_skills_from_root(
+        self, skills_root: Path, skip_names: Optional[set[str]] = None, *, catalog_only: bool = False,
+    ) -> List[SkillTool]:
         if not skills_root.exists():
             logger.debug("Skills root not found: %s", skills_root)
             return []
@@ -561,13 +577,13 @@ class SkillsManager:
         skill_tools: List[SkillTool] = []
         skip_names = skip_names or set()
         try:
-            skill_dirs = self._collect_skill_directories(skills_root)
+            skill_dirs = self._collect_skill_directories(skills_root, canonical_only=catalog_only)
             # Old workspaces retain copies of previously shipped files. Match
             # the VM's outer-package selection without hiding distinct children.
             loaded: dict[Path, str] = {}
             for skill_dir in skill_dirs:
                 try:
-                    skill_tool = SkillTool.from_directory(skill_dir)
+                    skill_tool = SkillTool.from_directory(skill_dir, catalog_only=catalog_only)
                     if skill_tool.name in skip_names:
                         continue
                     if any(loaded.get(parent) == skill_tool.name for parent in skill_dir.parents):
@@ -582,18 +598,20 @@ class SkillsManager:
 
         return skill_tools
 
-    def load_skills(self)-> List[SkillTool]:
+    def load_skills(self, *, catalog_only: bool = False) -> List[SkillTool]:
         """
         Load skills from the configuration file.
         """
         skill_tools = []
         workspace_skill_names = set()
         if self.workspace_skills_path is not None:
-            workspace_skills = self._load_skills_from_root(self.workspace_skills_path)
+            workspace_skills = self._load_skills_from_root(self.workspace_skills_path, catalog_only=catalog_only)
             skill_tools.extend(workspace_skills)
             workspace_skill_names = {tool.name for tool in workspace_skills}
 
-        skill_tools.extend(self._load_skills_from_root(self.default_skills_path, skip_names=workspace_skill_names))
+        skill_tools.extend(self._load_skills_from_root(
+            self.default_skills_path, skip_names=workspace_skill_names, catalog_only=catalog_only,
+        ))
 
         return skill_tools
     
@@ -647,13 +665,10 @@ class SkillsManager:
         for tool, display_name in zip(self.skill_tools, labels):
             skill_dir = Path(getattr(tool, "_skill_dir", "") or "")
             skill_dir_str = str(skill_dir)
-            skill_md = ""
-            skill_md_file = skill_dir / "SKILL.md"
-            if skill_dir_str and skill_md_file.is_file():
-                try:
-                    skill_md = skill_md_file.read_text(encoding="utf-8")
-                except UnicodeDecodeError:
-                    skill_md = skill_md_file.read_text(encoding="utf-8", errors="replace")
+            skill_md = tool.catalog_manifest
+            if skill_md is None:
+                skill_md_file = skill_dir / "SKILL.md"
+                skill_md = skill_md_file.read_text(encoding="utf-8", errors="replace") if skill_md_file.is_file() else ""
             if name_counts[display_name] > 1 and skill_dir_str:
                 location = skill_dir.name
                 for root in self.skill_roots:
@@ -676,7 +691,7 @@ class SkillsManager:
                 "allowed_tools": tool.allowed_tools,
                 "skill_dir": skill_dir_str,
                 "skill_md": skill_md,
-                "source": "workspace" if is_within_directory(skill_dir, self.workspace_skills_path) else "builtin",
+                "source": "workspace" if self.workspace_skills_path and skill_dir.is_relative_to(self.workspace_skills_path) else "builtin",
                 "category": self._skill_category(skill_dir),
             }
 

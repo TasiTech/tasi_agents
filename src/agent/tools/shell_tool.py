@@ -24,6 +24,31 @@ from src.common.log import logger
 from src.agent.tools.base_tool import BaseTool, ToolResult
 from src.agent.tools.workspace_paths import get_user_workspace_root
 
+SHELL_CONTROL_TOOLS = frozenset({"shell_output", "shell_kill"})
+_MISSING_TURN_SHELL = (
+    "No matching background shell in this turn. Stop polling this ID. "
+    "Use the exact shell_id returned by a successful shell call with run_in_background=true "
+    "in the current turn. If no command was started, run the required command in the foreground "
+    "with an appropriate timeout when it is safe to do so."
+)
+
+
+def _in_sandbox_turn():
+    from src.agent.vm import bridge
+
+    return bridge.channel is not None
+
+
+def shell_controls_available():
+    return not _in_sandbox_turn() or bool(BackgroundShellManager.get_available_ids())
+
+
+def _shell_id_schema(description):
+    schema = {"type": "string", "description": description}
+    if _in_sandbox_turn() and (ids := BackgroundShellManager.get_available_ids()):
+        schema["enum"] = ids
+    return schema
+
 
 def _decode_output_bytes(data: bytes) -> str:
     """Best-effort decoding for subprocess output, preferring UTF-8 on Windows."""
@@ -307,6 +332,13 @@ class ShellTool(BaseTool):
 
     @property
     def description(self) -> str:
+        if _in_sandbox_turn():
+            return (
+                "Execute a POSIX shell command in the session workspace. Prefer foreground execution "
+                "with an appropriate timeout when the output is needed. For background execution, set "
+                "run_in_background=true and use the exact shell_id returned by that call with shell_output "
+                "or shell_kill. The ID and background process are valid only during this agent turn."
+            )
         from src.agent.sandbox import sandbox_service
         if sandbox_service.enabled():
             return "Execute POSIX shell commands inside the configured sandbox. Use workspace-relative paths. Dependencies can be installed into .venv or the project directory; network must be allowed to download packages. Background commands return shell_id for shell_output/shell_kill."
@@ -494,6 +526,8 @@ Examples:
 
                 # Return immediately with shell_id
                 message = f"Command started in background. Use shell_output to monitor (shell_id='{shell_id}')."
+                if _in_sandbox_turn():
+                    message += " This shell ID expires at the end of this agent turn."
                 formatted_content = f"{message}\n\nCommand: {command}\nShell ID: {shell_id}"
 
                 return ToolResult(
@@ -561,25 +595,23 @@ class ShellOutputTool(BaseTool):
         - Supports optional regex filtering to show only lines matching a pattern
         - Use this tool when you need to monitor or check the output of a long-running shell
         - Shell IDs can be found using the shell tool with run_in_background=true
+        - Stop polling when the shell reaches a terminal status
 
         Process status values:
           - "running": Still executing
           - "completed": Finished successfully
           - "failed": Finished with error
           - "terminated": Was terminated
-          - "error": Error occurred
-
-        Example: shell_output(shell_id="abc12345")"""
+        - "error": Error occurred"""
 
     @property
     def parameters(self) -> dict[str, Any]:
         return {
             "type": "object",
             "properties": {
-                "shell_id": {
-                    "type": "string",
-                    "description": "The ID of the background shell to retrieve output from. Shell IDs are returned when starting a command with run_in_background=true.",
-                },
+                "shell_id": _shell_id_schema(
+                    "The exact shell_id returned by shell with run_in_background=true."
+                ),
                 "filter_str": {
                     "type": "string",
                     "description": "Optional regular expression to filter the output lines. Only lines matching this regex will be included in the result. Any lines that do not match will no longer be available to read.",
@@ -607,7 +639,8 @@ class ShellOutputTool(BaseTool):
             from src.agent.vm.routing import block_host_tools
             block_host_tools(self._sandbox_user_id)
             # Get background shell from manager
-            if shell_id.startswith("sbx-"):
+            sandbox_turn = _in_sandbox_turn()
+            if not sandbox_turn and shell_id.startswith("sbx-"):
                 from src.agent.sandbox import sandbox_service
                 result = sandbox_service.read_job(self._sandbox_user_id, shell_id, filter_str)
                 text = result["stdout"] + (f"\nstderr:\n{result['stderr']}" if result["stderr"] else "")
@@ -617,6 +650,8 @@ class ShellOutputTool(BaseTool):
                                   error=result["error"] or None, exit_code=result["returncode"], truncated=len(text) > 24000)
             bg_shell = BackgroundShellManager.get(shell_id)
             if not bg_shell:
+                if sandbox_turn:
+                    return ToolResult(success=False, error=_MISSING_TURN_SHELL)
                 available_ids = BackgroundShellManager.get_available_ids()
                 return ToolResult(
                     success=False,
@@ -662,19 +697,16 @@ class ShellKillTool(BaseTool):
         - Returns the final status and any remaining output before termination
         - Cleans up all resources associated with the shell
         - Use this tool when you need to terminate a long-running shell
-        - Shell IDs can be found using the shell tool with run_in_background=true
-
-        Example: shell_kill(shell_id="abc12345")"""
+        - Shell IDs are returned by the shell tool with run_in_background=true"""
 
     @property
     def parameters(self) -> dict[str, Any]:
         return {
             "type": "object",
             "properties": {
-                "shell_id": {
-                    "type": "string",
-                    "description": "The ID of the background shell to terminate. Shell IDs are returned when starting a command with run_in_background=true.",
-                },
+                "shell_id": _shell_id_schema(
+                    "The exact shell_id returned by shell with run_in_background=true."
+                ),
             },
             "required": ["shell_id"],
         }
@@ -693,11 +725,14 @@ class ShellKillTool(BaseTool):
             from src.agent.vm.routing import block_host_tools
             block_host_tools(self._sandbox_user_id)
             # Get remaining output before termination
-            if shell_id.startswith("sbx-"):
+            sandbox_turn = _in_sandbox_turn()
+            if not sandbox_turn and shell_id.startswith("sbx-"):
                 from src.agent.sandbox import sandbox_service
                 result = await asyncio.to_thread(sandbox_service.cancel, self._sandbox_user_id, shell_id)
                 return ToolResult(success=True, content=f"Sandbox command cancelled.\n{result['stdout']}")
             bg_shell = BackgroundShellManager.get(shell_id)
+            if sandbox_turn and not bg_shell:
+                return ToolResult(success=False, error=_MISSING_TURN_SHELL)
             if bg_shell:
                 remaining_lines = bg_shell.get_new_output()
             else:

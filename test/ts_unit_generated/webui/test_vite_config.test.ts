@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 
 const SOURCE_FILE = "src/webui/vite.config.ts";
-const EXPECTED_FUNCTIONS = [];
+const EXPECTED_FUNCTIONS = ["devStartupPort", "devStartupValue", "officePreviewScripts"];
 
 function readSource(): string {
   const projectRoot = process.env.PROJECT_ROOT;
@@ -39,4 +39,18 @@ describe(SOURCE_FILE, () => {
     expect(actual).toEqual(EXPECTED_FUNCTIONS);
   });
 
+  it("function exists #0001: devStartupPort", () => {
+    const actual = extractFunctionNames(readSource());
+    expect(actual).toContain("devStartupPort");
+  });
+
+  it("function exists #0002: devStartupValue", () => {
+    const actual = extractFunctionNames(readSource());
+    expect(actual).toContain("devStartupValue");
+  });
+
+  it("function exists #0003: officePreviewScripts", () => {
+    const actual = extractFunctionNames(readSource());
+    expect(actual).toContain("officePreviewScripts");
+  });
 });

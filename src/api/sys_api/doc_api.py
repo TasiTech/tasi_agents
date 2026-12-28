@@ -134,10 +134,6 @@ async def upload_doc(data: Annotated[str, Body()], files: List[UploadFile] = Fil
 
             database_client.hset(f"documents_{req.user_id}", doc_id, json.dumps(doc_info))
             logger.debug(f"document {doc_id} info saved to redis")
-            if doc_id is None:
-                raise_http_exception(DocumentOperResultCode.DOCUMENT_RESULT_CODE_CREATE_FAILED,
-                                     f"upload doc {file_name} failed")
-
             doc_ids.append(doc_id)
         return UploadDocResponse(result_code=DocumentOperResultCode.DOCUMENT_RESULT_CODE_SUCCESS,
                                  result_message=f"upload doc start", doc_ids=doc_ids)

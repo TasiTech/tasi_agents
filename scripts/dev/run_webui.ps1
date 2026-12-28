@@ -113,12 +113,19 @@ if (!$Npm) {
 
 $DefaultArgs = @()
 $WebuiPort = Get-DotEnvValue -Path $EnvFile -Name "WEBUI_PORT"
+$StartupProfile = Join-Path $ProjectRoot "workspace\.tasi-startup.json"
+if (Test-Path -LiteralPath $StartupProfile) {
+    $Startup = Get-Content -LiteralPath $StartupProfile -Raw | ConvertFrom-Json
+    if ($Startup.WEBUI_PORT -match '^\d{1,5}$' -and [int]$Startup.WEBUI_PORT -ge 1 -and [int]$Startup.WEBUI_PORT -le 65535) {
+        $WebuiPort = [string]$Startup.WEBUI_PORT
+    }
+}
 if ($WebuiPort) {
     $env:WEBUI_PORT = $WebuiPort
 }
 if ($WebuiPort -and !(Test-HasPortArg -Args $ExtraArgs)) {
     $DefaultArgs += @("--port", $WebuiPort)
-    Write-Host "Using WEBUI_PORT from .env: $WebuiPort"
+    Write-Host "Using configured WebUI port: $WebuiPort"
 }
 
 $NpmArgs = @("--prefix", $WebuiDir, "run", "dev", "--") + $DefaultArgs + $ExtraArgs

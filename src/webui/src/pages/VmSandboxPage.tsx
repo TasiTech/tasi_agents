@@ -13,6 +13,8 @@ interface Props {
   tr: TranslateFn;
   initial: SandboxStatus;
   onModeChange: (next: SandboxStatus) => void;
+  tab: string;
+  onTabChange: (tab: string) => void;
 }
 
 function duration(seconds: number, tr: TranslateFn): string {
@@ -33,14 +35,16 @@ function stateTag(state: string, tr: TranslateFn, dockerBackend = false) {
   return <Tag color={color}>{label}</Tag>;
 }
 
-export default function VmSandboxPage({ api, tr, initial, onModeChange }: Props): JSX.Element {
-  const [tab, setTab] = useState("execution");
+export default function VmSandboxPage({ api, tr, initial, onModeChange, tab, onTabChange }: Props): JSX.Element {
+  const initialTab = useRef(tab);
   const [inventory, setInventory] = useState<VmInventory>();
   const [status, setStatus] = useState(initial);
   const dockerBackend = status.execution_backend === "docker";
   const plainDocker = dockerBackend && status.docker_runtime === "docker";
   const imagePolicy = dockerBackend ? status.vm_execution : undefined;
-  const archives = useVmImageArchives(api, tab === "images" || (tab === "execution" && imagePolicy) ? tab : undefined);
+  const imageControllerReady = dockerBackend && status.vm_configured === true && !!inventory
+    && (inventory.runtimes ?? ["docker"]).includes("docker");
+  const archives = useVmImageArchives(api, tab === "images" || tab === "execution" ? tab : undefined);
   const { queryVms } = sandboxPolicy(status);
   const [error, setError] = useState<"node" | "policy">();
   const [notice, setNotice] = useState<{ type: "error" | "success"; message: string }>();
@@ -81,11 +85,11 @@ export default function VmSandboxPage({ api, tr, initial, onModeChange }: Props)
   }, [api, onModeChange]);
 
   useEffect(() => {
-    void refresh(initial);
+    if (initialTab.current !== "runtime") void refresh(initial);
     return () => { sequence.current++; };
   }, [initial, refresh]);
   useEffect(() => {
-    if (tab !== "machines" || busy || !queryVms || error) return;
+    if (tab !== "instances" || busy || !queryVms || error) return;
     const id = window.setInterval(() => {
       if (document.visibilityState === "visible") void refresh(undefined, true);
     }, 15000);
@@ -133,7 +137,7 @@ export default function VmSandboxPage({ api, tr, initial, onModeChange }: Props)
       const { image } = await api.saveUserContainerImage(saveTarget.user_id, saveTarget.generation, imageName.trim());
       archives.addImage(image);
       setSaveTarget(undefined);
-      setTab("images");
+      onTabChange("images");
       setNotice({ type: "success", message: tr("Image saved.", "镜像已保存。") });
     } catch (err) {
       const code = err instanceof Error ? err.message.match(/^HTTP (\d+)/)?.[1] : undefined;
@@ -152,7 +156,7 @@ export default function VmSandboxPage({ api, tr, initial, onModeChange }: Props)
   const showResources = inventory?.instances.some(vm => vm.resources);
   const refreshButton = <Button loading={busy} onClick={() => {
     setNotice(undefined);
-    if (tab === "execution" && imagePolicy) void archives.run({ kind: "list" });
+    if (tab === "execution") void archives.run({ kind: "list" });
     void refresh();
   }}>
     {error ? tr("Retry", "重试") : tr("Refresh", "刷新")}
@@ -160,8 +164,9 @@ export default function VmSandboxPage({ api, tr, initial, onModeChange }: Props)
   const policy = <Flex vertical gap={12}>
     {status.vm_execution && <VmExecutionSettings settings={status.vm_execution} inventory={inventory} tr={tr} dockerBackend={dockerBackend}
       plainDocker={plainDocker}
+      imageControllerReady={imageControllerReady}
       archives={archives.library?.images} archiveError={archives.failure?.kind === "list"}
-      archiveBusy={dockerBackend && (busy || !!archives.pending)}
+      archiveBusy={!!archives.pending || (dockerBackend && busy)}
       onSave={syncExecution} onReload={() => syncExecution()} />}
     <Card size="small" title={tr("Overview", "运行概况")} extra={refreshButton}>
       <Flex align="center" wrap="wrap" gap={16}>
@@ -269,17 +274,18 @@ export default function VmSandboxPage({ api, tr, initial, onModeChange }: Props)
   return <Flex vertical gap={12}>
     {notice && <Alert showIcon type={notice.type} message={notice.message} closable onClose={() => setNotice(undefined)} />}
     <Tabs activeKey={tab} onChange={key => {
-      setTab(key);
+      onTabChange(key);
       setNotice(undefined);
-      if (key === "machines" && !busy && queryVms && !error) void refresh();
+      if (key !== "runtime" && (tab === "runtime" || key === "instances") && !busy) void refresh();
     }} items={[
       { key: "execution", label: tr("Execution sandbox", "执行沙箱"), children: policy },
       { key: "runtime", label: tr("Background tasks and tool policy", "后台任务与工具策略"), children: <AgentRuntimeSettingsCard api={api} tr={tr} /> },
       { key: "images", label: tr("Docker images", "Docker 镜像管理"), children: <VmImageArchives api={api} tr={tr} archives={archives}
         busy={!!imagePolicy && busy} current={imagePolicy?.archive_id} onRefresh={imagePolicy ? () => void refresh() : undefined}
         dockerActive={imagePolicy?.runtime === "docker"}
+        canActivate={imageControllerReady}
         onActivate={imagePolicy ? id => syncExecution({ ...imagePolicy, runtime: "docker", archive_id: id }) : undefined} /> },
-      { key: "machines", label: instancesTitle, children: machines },
+      { key: "instances", label: instancesTitle, children: machines },
     ]} />
     <Modal open={!!saveTarget} title={tr("Save container as image", "将用户容器保存为镜像")}
       okText={tr("Save image", "保存镜像")} cancelText={tr("Cancel", "取消")} confirmLoading={saving}

@@ -568,6 +568,13 @@ class CronServiceRegistry:
     _lock = threading.Lock()
 
     @classmethod
+    def apply_settings(cls, config):
+        with cls._lock:
+            for service in cls._services.values():
+                service.poll_interval_seconds = max(float(config.get("poll_interval_seconds", 1)), 0.2)
+                service.default_timezone = str(config.get("timezone") or "Asia/Shanghai")
+
+    @classmethod
     def _resolve_storage_dir(cls, user_id: str) -> Path:
         try:
             user_root = get_user_workspace_root(user_id, create=True)

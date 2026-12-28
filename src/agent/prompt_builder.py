@@ -43,6 +43,7 @@ def build_agent_prompt(
         role_lines = [
             "You are the Loop Agent, the main coordinator for the user's task.",
             "Plan the work, choose the right tools or skills, iterate on observations, and synthesize the final answer.",
+            "Batch independent reads or lookups in one model turn. Use installed packages when they can produce the requested deliverable.",
         ]
     else:
         role_lines = [

@@ -1,6 +1,7 @@
 """Platform side of one authenticated VM run. All authority stays on this side."""
 import base64
 import dataclasses
+import json
 import logging
 import re
 import socket
@@ -16,13 +17,16 @@ from src.agent.runtime.context import current_run
 from src.agent.runtime.policy import _review_tool, action, canonical_name
 from src.agent.runtime.store import RunCapacity
 from src.common.messages import AppResponseMessage, ChunkMessage
+from src.common.citations import annotate_used_citations, citation_source_links, merge_citations
 from src.common.session_store import append_session_event, append_session_message, now_iso
+from src.agent.runtime.steering import SteeringUpdate, steered_stream
 from . import authorize, docker_execution, settings, wire
 from .model_stream import ModelRequestFailed, TurnStream
 from .mcp_catalog import approved_connection, saved_tools
 from .tool_catalog import tool_names
 
 _LOG = logging.getLogger(__name__)
+_IMAGE_PREPARATION = threading.Lock()
 TOOLS = tool_names()
 TYPES = {"LoopAgent", "LiveAgent", "WorkflowAgent"}
 MAX_MODEL_CALLS = 50
@@ -35,13 +39,18 @@ _SKILL_TEXT = {".md", ".txt", ".py", ".js", ".mjs", ".sh", ".json", ".yaml", ".y
 _SKILL_BINARY = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".pdf", ".docx", ".pptx", ".xlsx", ".gz", ".zip"}
 DISPLAY_TYPES = {
     "intermediate_chunk": {"reasoning_content", "tool_call", "tool_result", "workflow_status",
-                           "workflow_output", "text", "citations", "followup_questions"},
+                           "workflow_output", "text", "citations", "followup_questions", "followup_turn"},
     "final_chunk": {"text", "followup_questions", "citations"},
 }
 
 
 class _KnowledgeSearchFailed(Exception):
     """Only static, guest-safe messages may cross the VM boundary."""
+
+
+class _SandboxImageUnavailable(RuntimeError):
+    def __init__(self):
+        super().__init__("Virtual machine run failed (image)")
 
 
 def _knowledge_targets(config, user):
@@ -214,6 +223,32 @@ def _history(records):
             yield {"role":role, "content":content}
 
 
+def _link_staged_citations(citations, files, user):
+    from src.agent.sandbox.file_pages import read_page
+
+    linked = []
+    for citation in citations:
+        metadata = citation.get("metadata")
+        if citation.get("type") == "document" and isinstance(metadata, dict):
+            path = str(metadata.get("source_path") or "").removeprefix("./")
+            path = re.sub(r"^/(?:sessions/[0-9a-f]{64}/work|home/agent/workspace|root/workspace|workspace)/", "", path)
+            source = files.attachment_sources.get(path)
+            excerpt = str(citation.get("source_highlight") or "")
+            line = metadata.get("start_line", 1)
+            if source and excerpt and type(line) is int:
+                try:
+                    original, _ = read_page(files.source / path, line, limit=min(excerpt.count("\n") + 1, 500))
+                except (OSError, ValueError):
+                    original = ""
+            else:
+                original = ""
+            if source and excerpt and original.strip().startswith(excerpt):
+                citation = {key: citation[key] for key in ("id", "index", "content", "source_highlight") if key in citation}
+                citation.update(type="session_document", metadata={**source, "start_line": line, "source_excerpt_verified": True})
+        linked.append(citation)
+    return citation_source_links(linked, user_id=user)
+
+
 def _model_arguments(payload):
     # Do not accept endpoint, model, headers, provider-specific options, or remote media URLs.
     args = {k: payload[k] for k in ("messages", "tools", "tool_choice", "temperature", "reasoning_enabled")
@@ -243,12 +278,15 @@ class RemoteApp:
     agent = listener_thread = None
     run_error = ""
     _background_usage_recorded = False
+    personalize = False
+    _reply_preferences = None
 
     def __init__(self, req, agent_config):
         from src.agent.runtime.service import run_service
 
         authorize(req.user_id)
         self.req = req
+        self.agent_name = req.agent_name
         policy = run_service.settings()
         catalog = [tool for tool in saved_tools(req.user_id) if action(tool, policy) != "deny"]
         self.config = guest_config(agent_config, req.user_id, catalog=catalog)
@@ -322,24 +360,28 @@ class RemoteApp:
             except OSError:
                 pass
 
-    def _payload(self):
+    def _payload(self, message=None):
         from src.agent.runtime.service import run_service
 
         req = self.req
-        if not req.message or req.message.audio:
-            raise ValueError("VM chat requires a text message")
-        images = list(req.message.images or [])
-        if req.message.image:
-            images.extend(req.message.image if isinstance(req.message.image, list) else [req.message.image])
+        message = req.message if message is None else message
+        if not message:
+            raise ValueError("VM chat requires a message")
+        images = list(message.images or [])
+        if message.image:
+            images.extend(message.image if isinstance(message.image, list) else [message.image])
         options = {k: v for k, v in req.merged_agent_args().items()
                    if k in {"language", "reasoning_enabled", "enable_reasoning", "thinking_enabled",
                             "enable_thinking", "use_emotion"} and isinstance(v, (str, bool))}
+        if evidence := (req.agent_args or {}).get("_route_evidence"):
+            options["_route_evidence"] = evidence
         runtime = run_service.settings()
         self._recovery_context = self._load_recovery() if self._recovery else ""
         return {**settings.execution().run_fields(), "user_id": req.user_id, "session_id": req.session_id,
                 "run_id": self.run_id, "mcp_tools": [t.manifest() for t in self.mcp_tools.values()],
-                "config": self.config, "args": options, "query": req.message.text or "",
+                "config": self.config, "args": options, "query": message.text or "",
                 "images": images, "history": list(_history(req.history)), "skills": self.skills,
+                "live_input": getattr(self, "steering", None) is not None,
                 **({"tool_recovery": True} if self._recovery else {}),
                 "discovery": {"deferred_tools_enabled": runtime.deferred_tools_enabled,
                               "deferred_tools_threshold": runtime.deferred_tools_threshold}}
@@ -359,11 +401,18 @@ class RemoteApp:
 
     def _model(self, message, emit=None):
         """Produce one call's deltas. TurnStream sends end after all bytes reach the guest."""
-        self.model_calls += 1
-        if self.model_calls > MAX_MODEL_CALLS:
-            raise PermissionError("VM model call limit reached")
+        from src.agent.providers.llm.dsml import ToolCallFormatError
+        from src.agent.runtime.personalization import preference_scope
+
+        source = getattr(self, "steering", None)
+        send = emit or self._send
+        if message.get("steering_checkpoint") is True:
+            send({"type": "delta", "steering": source.take(force=True) if source else []})
+            return
         stream = message.get("stream") is True
         arguments = _model_arguments(message["arguments"])
+        if not stream and message["arguments"].get("auxiliary") is True:
+            arguments["auxiliary"] = True
         # ToolCatalog adds this read-only helper dynamically. It only searches
         # equipped tools and must undergo the same approval checks as they do.
         self._search_visible = False
@@ -387,14 +436,28 @@ class RemoteApp:
                 arguments["messages"] = [{**first, "content": first["content"] + "\n\n" + self._recovery_context}, *rest]
             else:
                 arguments["messages"] = [{"role": "system", "content": self._recovery_context}, *arguments["messages"]]
-        result = usage.metered_completion(self._provider(), stream=stream, **arguments)
-        send = emit or self._send
+        def complete(messages):
+            self.model_calls += 1
+            if self.model_calls > MAX_MODEL_CALLS:
+                raise PermissionError("VM model call limit reached")
+            with preference_scope(self.req.user_id, self._reply_preferences):
+                return usage.metered_completion(self._provider(), stream=stream, **{**arguments, "messages": messages})
+
+        result = (steered_stream(arguments["messages"], source, complete)
+                  if stream and source and message.get("steering") is True else complete(arguments["messages"]))
         try:
             for part in result if stream else [result]:
                 if self.closed.is_set():
                     return
+                if isinstance(part, SteeringUpdate):
+                    send({"type": "delta", "steering": part.messages, "previous_answer": part.previous_answer})
+                    continue
                 data = dataclasses.asdict(part) if dataclasses.is_dataclass(part) else part
                 send({"type": "delta", "value": {"choices": data["choices"]}})
+        except ToolCallFormatError:
+            if not stream or self.closed.is_set():
+                raise
+            send({"type": "delta", "value": {"choices": [{"finish_reason": "invalid_tool_call"}]}})
         finally:
             if stream and callable(getattr(result, "close", None)):
                 result.close()
@@ -520,6 +583,16 @@ class RemoteApp:
             text = "Model request failed. The reply is incomplete." if english else "模型请求失败，回复未完成。"
         elif self.run_error == "Virtual machine stream timed out":
             text = "Sandbox communication timed out. The reply was interrupted." if english else "沙箱通信超时，回复中断。"
+        elif self.run_error == "Invalid voice recording":
+            text = "Invalid voice recording. Please record again." if english else "录音无法读取，请重新录制。"
+        elif self.run_error == "No speech recognized":
+            text = "No speech recognized. Please record again." if english else "没有识别到语音，请重新录制。"
+        elif self.run_error == "Speech recognition unavailable":
+            text = "Speech recognition is unavailable. Please try again later." if english else "语音识别暂不可用，请稍后重试。"
+        elif self.run_error == "Speech synthesis unavailable":
+            text = "Voice playback is unavailable. Please request a text reply." if english else "语音播报暂不可用，可以改用文字回复。"
+        elif self.run_error == "Virtual machine run failed (image)":
+            text = "The selected sandbox image is unavailable. Please try again later." if english else "当前沙箱镜像暂不可用，请稍后重试。"
         return AppResponseMessage(user_id=req.user_id, session_id=req.session_id, agent_name=req.agent_name,
                                   chunk_message=self._text("\n\n" + text)).model_dump_json() + "\n"
 
@@ -549,6 +622,8 @@ class RemoteApp:
                 reason = frame.get("code")
                 if reason == "stream_timeout":
                     raise TimeoutError("VM controller stream timed out")
+                if reason == "image" and not inputs:
+                    raise _SandboxImageUnavailable()
                 if reason not in ("queue_full", "timeout", "cancelled", "conflict", "worker_failed",
                                   "capacity", "resources", "runtime", "storage", "image"):
                     reason = "unavailable"
@@ -611,6 +686,10 @@ class RemoteApp:
                     raise ValueError("Unexpected VM display event")
                 if chunk.data_type in ("text", "reasoning_content") and not isinstance(chunk.content, str):
                     raise ValueError("Expected text output from the VM")
+                if chunk.data_type == "followup_turn":
+                    if not getattr(self, "steering", None):
+                        raise ValueError("Unexpected live input acknowledgement")
+                    chunk.content = self.steering.deliver(chunk.content)
                 chunk.agent_name = request.agent_name
                 # Background delivery commits each event to SQLite. Combine
                 # adjacent tokens already in this read, never wait for more.
@@ -631,12 +710,86 @@ class RemoteApp:
             else:
                 raise ValueError("Unknown VM operation")
 
+    def _sandbox_chunks(self, payload, files, info):
+        recorded = False
+        for attempt in range(2):
+            try:
+                with wire.connect() as channel, channel.makefile("rb") as reader:
+                    self.channel = channel
+                    if self.closed.is_set():
+                        return
+                    authorize(self.req.user_id)
+                    if not recorded:
+                        if not self.background:
+                            usage.record_agent_invocation(self.identity, user_turn=True)
+                        attachments = getattr(self, "input_attachments", None)
+                        append_session_message(**info, role="user", content=payload["query"],
+                                               source="vm", record_type="user_text",
+                                               extra={"attachments": attachments} if attachments else None)
+                        recorded = True
+                    channel.sendall(wire.encode({**payload, "artifact_limit": files.limit}))
+                    yield from self._stream(reader, files)
+                return
+            except _SandboxImageUnavailable:
+                archive_id = payload.get("archive_id")
+                if attempt or not archive_id or not docker_execution():
+                    raise
+            finally:
+                self.channel = None
+
+            # Changing the worker image invalidates the controller's prepared
+            # image. Recover from the approved archive only before a turn starts.
+            with _IMAGE_PREPARATION:
+                if self.closed.is_set():
+                    return
+                authorize(self.req.user_id)
+                try:
+                    if settings.execution().archive_id != archive_id:
+                        raise _SandboxImageUnavailable()
+                    wire.prepare_stored_image(archive_id)
+                except (RuntimeError, ValueError, OSError, EOFError) as exc:
+                    raise _SandboxImageUnavailable() from exc
+
     def run(self):
         from .transfer import PlatformFiles
         req = self.req
-        payload = self._payload()
+        if self.closed.is_set():
+            return
+        message = req.message
+        speech = None
+        voice_reply = req.response_type in ("audio", "mixed")
+        if (message and message.audio) or voice_reply:
+            from src.apps.turn_speech import TurnSpeech
+            speech = TurnSpeech(self.closed, req.merged_agent_args().get("language"))
         info = dict(user_id=req.user_id, session_id=req.session_id, agent_name=req.agent_name)
+        if message and message.audio:
+            if not (message.text or "").strip():
+                try:
+                    transcript = speech.transcribe(message.audio)
+                except RuntimeError as exc:
+                    if self.closed.is_set():
+                        return
+                    self.run_error = str(exc)
+                    raise
+                if self.closed.is_set():
+                    return
+                message = message.model_copy(update={"text": transcript})
+                chunk = self._text(transcript).model_copy(update={"agent_name": "asr"})
+                yield AppResponseMessage(**{**info, "agent_name": "asr"}, chunk_message=chunk).model_dump_json() + "\n"
+            message = message.model_copy(update={"audio": None})
+        if self.closed.is_set():
+            return
+        if self.personalize:
+            from src.agent.runtime.personalization import turn_preferences
+
+            self._reply_preferences = turn_preferences(req.user_id, message.text if message else "",
+                                                       req.merged_agent_args().get("language"),
+                                                       session_id=req.session_id)
+        payload = self._payload(message)
         answer, reasoning = [], []
+        citations = []
+        citation_status = None
+        reply_emotion = None
         # Persist positions in Unicode code points so history can interleave
         # display events with the single assistant message used for context.
         reply_offset = 0
@@ -655,23 +808,37 @@ class RemoteApp:
             pending_size = 0
             last_write = time.monotonic()
 
+        def save_answer():
+            save_reasoning()
+            if answer:
+                text = "".join(answer)
+                used = annotate_used_citations(text, citations)
+                append_session_message(**info, role="assistant", content=text,
+                                       reasoning_content="".join(reasoning), source="vm", record_type="final_result",
+                                       extra={**({"citations": used} if used else {}),
+                                              **({"citation_status": citation_status} if citation_status else {})})
+
         day = usage.consume(req.user_id, "sandbox_jobs", req.agent_name)
         started = time.monotonic()
         try:
-            with wire.connect() as channel, channel.makefile("rb") as reader, PlatformFiles(
-                    req.user_id, req.session_id, self.run_id) as files:
-                self.channel = channel
-                if self.closed.is_set():
-                    return
-                authorize(req.user_id)
-                if not self.background:
-                    usage.record_agent_invocation(self.identity, user_turn=True)
-                append_session_message(**info, role="user", content=req.message.text, source="vm", record_type="user_text")
-                channel.sendall(wire.encode({**payload, "artifact_limit": files.limit}))
-                for chunk in self._stream(reader, files):
+            with (
+                PlatformFiles(req.user_id, req.session_id, self.run_id) as files,
+                closing(self._sandbox_chunks(payload, files, info)) as chunks,
+            ):
+                for chunk in chunks:
                     # Live delivery stays immediate. Avoid reading and rewriting
                     # the entire history file for every reasoning token.
-                    if chunk.chunk_type == "intermediate_chunk" and chunk.data_type == "reasoning_content":
+                    if chunk.data_type == "followup_turn":
+                        save_answer()
+                        answer.clear()
+                        reasoning.clear()
+                        citations.clear()
+                        citation_status = None
+                        reply_emotion = None
+                        reply_offset = 0
+                        append_session_message(**info, role="user", content=chunk.content,
+                                               source="live_input", record_type="user_text")
+                    elif chunk.chunk_type == "intermediate_chunk" and chunk.data_type == "reasoning_content":
                         text = str(chunk.content)
                         reasoning.append(text)
                         pending_reasoning.append(text)
@@ -682,12 +849,29 @@ class RemoteApp:
                         save_reasoning()
                         if chunk.chunk_type == "final_chunk" and chunk.data_type == "text":
                             answer.append(chunk.content)
+                            reply_emotion = chunk.emotion or reply_emotion
                             reply_offset += len(chunk.content)
+                        elif chunk.data_type == "citations":
+                            try:
+                                value = json.loads(chunk.content) if isinstance(chunk.content, str) else chunk.content
+                            except ValueError:
+                                continue
+                            incoming = value.get("citations") if isinstance(value, dict) else value
+                            status = value.get("citation_status") if isinstance(value, dict) else None
+                            citations[:] = _link_staged_citations(merge_citations(
+                                citations, incoming if isinstance(incoming, list) else [],
+                            ), files, req.user_id)
+                            citation_status = status if isinstance(status, dict) and not citations else None
+                            chunk.content = json.dumps(
+                                {"citations": citations, "citation_status": citation_status} if isinstance(value, dict) else citations,
+                                ensure_ascii=False,
+                            )
                         elif chunk.chunk_type == "intermediate_chunk":
                             append_session_event(**info, event_type="chunk", content=chunk.content,
                                                  chunk_type=chunk.chunk_type, data_type=chunk.data_type,
                                                  extra={"reply_offset": reply_offset})
-                    yield AppResponseMessage(**info, chunk_message=chunk).model_dump_json() + "\n"
+                    if req.response_type != "audio" or chunk.data_type == "followup_turn":
+                        yield AppResponseMessage(**info, chunk_message=chunk).model_dump_json() + "\n"
         except Exception as exc:
             if not self.closed.is_set():
                 # No remote logs, provider exceptions or credentials in chat events.
@@ -695,13 +879,28 @@ class RemoteApp:
                     self.run_error = ("Virtual machine stream timed out" if isinstance(exc, TimeoutError)
                                       else "Virtual machine model request failed")
                     raise RuntimeError(self.run_error) from exc
+                if isinstance(exc, _SandboxImageUnavailable):
+                    self.run_error = str(exc)
                 if isinstance(exc, RuntimeError) and str(exc).startswith("Virtual machine"):
                     raise
                 raise RuntimeError("Virtual machine task failed or lost contact with its execution node") from exc
         finally:
-            self.channel = None
             usage.record(req.user_id, day, req.agent_name, "", {"sandbox_ms": int((time.monotonic()-started)*1000)})
-            save_reasoning()
-            if answer:
-                append_session_message(**info, role="assistant", content="".join(answer),
-                                       reasoning_content="".join(reasoning), source="vm", record_type="final_result")
+            save_answer()
+        if voice_reply and answer and not self.closed.is_set():
+            spoken = False
+            with closing(speech.speak("".join(answer), reply_emotion)) as audio_stream:
+                for audio in audio_stream:
+                    if self.closed.is_set():
+                        return
+                    spoken = True
+                    chunk = ChunkMessage(chunk_type="final_chunk", data_type="audio", time=now_iso(),
+                                         agent_name=req.agent_name, content=base64.b64encode(audio).decode("ascii"))
+                    yield AppResponseMessage(**info, chunk_message=chunk).model_dump_json() + "\n"
+            if not spoken and not self.closed.is_set():
+                if req.response_type == "audio":
+                    self.run_error = "Speech synthesis unavailable"
+                    raise RuntimeError(self.run_error)
+                chunk = ChunkMessage(chunk_type="final_chunk", data_type="event", time=now_iso(),
+                                     agent_name=req.agent_name, content="VOICE_REPLY_UNAVAILABLE")
+                yield AppResponseMessage(**info, chunk_message=chunk).model_dump_json() + "\n"

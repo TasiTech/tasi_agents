@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 
 const SOURCE_FILE = "src/webui/src/App.tsx";
-const EXPECTED_FUNCTIONS = ["App", "loadConnection", "saveConnection"];
+const EXPECTED_FUNCTIONS = ["App", "AuthPage", "BrandLogo", "brandTagline", "defaultApiHost", "loadBrand", "loadConnection", "loadPage", "makeAntDesignTheme", "navIcon", "nextTheme", "normalizeBrandConfig", "saveAuth", "saveBrand", "saveConnection", "savePage"];
 
 function readSource(): string {
   const projectRoot = process.env.PROJECT_ROOT;
@@ -44,13 +44,78 @@ describe(SOURCE_FILE, () => {
     expect(actual).toContain("App");
   });
 
-  it("function exists #0002: loadConnection", () => {
+  it("function exists #0002: AuthPage", () => {
+    const actual = extractFunctionNames(readSource());
+    expect(actual).toContain("AuthPage");
+  });
+
+  it("function exists #0003: BrandLogo", () => {
+    const actual = extractFunctionNames(readSource());
+    expect(actual).toContain("BrandLogo");
+  });
+
+  it("function exists #0004: brandTagline", () => {
+    const actual = extractFunctionNames(readSource());
+    expect(actual).toContain("brandTagline");
+  });
+
+  it("function exists #0005: defaultApiHost", () => {
+    const actual = extractFunctionNames(readSource());
+    expect(actual).toContain("defaultApiHost");
+  });
+
+  it("function exists #0006: loadBrand", () => {
+    const actual = extractFunctionNames(readSource());
+    expect(actual).toContain("loadBrand");
+  });
+
+  it("function exists #0007: loadConnection", () => {
     const actual = extractFunctionNames(readSource());
     expect(actual).toContain("loadConnection");
   });
 
-  it("function exists #0003: saveConnection", () => {
+  it("function exists #0008: loadPage", () => {
+    const actual = extractFunctionNames(readSource());
+    expect(actual).toContain("loadPage");
+  });
+
+  it("function exists #0009: makeAntDesignTheme", () => {
+    const actual = extractFunctionNames(readSource());
+    expect(actual).toContain("makeAntDesignTheme");
+  });
+
+  it("function exists #0010: navIcon", () => {
+    const actual = extractFunctionNames(readSource());
+    expect(actual).toContain("navIcon");
+  });
+
+  it("function exists #0011: nextTheme", () => {
+    const actual = extractFunctionNames(readSource());
+    expect(actual).toContain("nextTheme");
+  });
+
+  it("function exists #0012: normalizeBrandConfig", () => {
+    const actual = extractFunctionNames(readSource());
+    expect(actual).toContain("normalizeBrandConfig");
+  });
+
+  it("function exists #0013: saveAuth", () => {
+    const actual = extractFunctionNames(readSource());
+    expect(actual).toContain("saveAuth");
+  });
+
+  it("function exists #0014: saveBrand", () => {
+    const actual = extractFunctionNames(readSource());
+    expect(actual).toContain("saveBrand");
+  });
+
+  it("function exists #0015: saveConnection", () => {
     const actual = extractFunctionNames(readSource());
     expect(actual).toContain("saveConnection");
+  });
+
+  it("function exists #0016: savePage", () => {
+    const actual = extractFunctionNames(readSource());
+    expect(actual).toContain("savePage");
   });
 });

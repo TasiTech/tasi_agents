@@ -4,7 +4,9 @@ import { CloseOutlined, CompressOutlined, DownloadOutlined, ExpandOutlined, EyeO
 import type { ApiClient } from "../api/client";
 import type { TranslateFn } from "../types";
 import { buildFileUrl } from "../utils/artifacts";
-import { generatedFile, generatedPreviewKind, type GeneratedFile } from "../utils/generatedFiles";
+import { generatedFile, type GeneratedFile } from "../utils/generatedFiles";
+import { filePreviewKind } from "../utils/filePreview";
+import FilePreview from "./FilePreview";
 
 interface FileActions {
   baseUrl: string;
@@ -29,7 +31,7 @@ export function GeneratedFileCards({ files, onPreview, baseUrl, userId, tr }: Fi
           {(type || size) && <small>{[type, size].filter(Boolean).join(" · ")}</small>}
         </div>
         <div className="generated-file-actions">
-          {generatedPreviewKind(file.filename) &&
+          {filePreviewKind(file.filename) &&
             <Button size="small" icon={<EyeOutlined />} aria-label={`${tr("Preview", "预览")} ${file.filename}`}
               onClick={() => onPreview(file)}>{tr("Preview", "预览")}</Button>}
           <Button size="small" icon={<DownloadOutlined />} download={file.filename}
@@ -39,59 +41,6 @@ export function GeneratedFileCards({ files, onPreview, baseUrl, userId, tr }: Fi
       </li>;
     })}
   </ul>;
-}
-
-const OFFICE_CSP = "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'\">";
-
-function FilePreview({ file, api, userId, tr }: { file: GeneratedFile; api: ApiClient; userId: string; tr: TranslateFn }): JSX.Element {
-  const kind = generatedPreviewKind(file.filename);
-  const [result, setResult] = useState<
-    { kind: "pdf"; url: string } | { kind: "html" | "text"; content: string; truncated: boolean }
-  >();
-  const [failed, setFailed] = useState(false);
-  useEffect(() => {
-    if (kind !== "text" && kind !== "office") return;
-    const controller = new AbortController();
-    let pdfUrl: string | undefined;
-    void api.readFilePreview(userId, file.path, kind === "office", controller.signal).then((preview) => {
-      if (controller.signal.aborted) return;
-      if (preview.kind === "pdf") {
-        pdfUrl = URL.createObjectURL(preview.blob);
-        setResult({ kind: "pdf", url: pdfUrl });
-      } else {
-        setResult(preview);
-      }
-    }).catch(() => {
-      if (!controller.signal.aborted) setFailed(true);
-    });
-    return () => {
-      controller.abort();
-      if (pdfUrl) URL.revokeObjectURL(pdfUrl);
-    };
-  }, [api, file.path, kind, userId]);
-  if (failed) return <Alert showIcon type="error" message={tr("Preview unavailable. You can download the original file.", "暂时无法预览，可下载原文件。")} />;
-  const url = api.fileRenderUrl(userId, { path: file.path });
-  if (kind === "image") return <div className="generated-preview-image">
-    <img src={url} alt={file.filename} onError={() => setFailed(true)} />
-  </div>;
-  if (kind === "video") return <div className="generated-preview-image">
-    <video src={url} aria-label={file.filename} controls playsInline preload="metadata" onError={() => setFailed(true)} />
-  </div>;
-  if (kind === "pdf") return <iframe className="generated-preview-frame" src={url + "#view=Fit&pagemode=none"} title={file.filename} />;
-  if (!kind) return <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={tr("Download this file to open it.", "请下载文件后打开。")} />;
-  if (!result) return <Spin />;
-  if (result.kind === "pdf") return <iframe className="generated-preview-frame" src={result.url + "#view=Fit&pagemode=none"} title={file.filename} />;
-  if (result.kind === "html") {
-    const isolatedHtml = result.content.replace(/<head>/i, "$&" + OFFICE_CSP);
-    return <>
-      <span className="generated-preview-mode">{tr("Content preview", "内容预览")}</span>
-      <iframe className="generated-preview-frame" sandbox="" srcDoc={isolatedHtml} title={file.filename} />
-    </>;
-  }
-  return <>
-    {result.truncated && <Alert showIcon type="info" message={tr("Showing the first 512 KB. Download to view the full file.", "当前预览前 512 KB，下载可查看完整文件。")} />}
-    <pre className="generated-file-text">{result.content}</pre>
-  </>;
 }
 
 export default function GeneratedFilesDrawer({ open, api, userId, sessionId, file, onSelect, onClose, refreshKey, tr }: {

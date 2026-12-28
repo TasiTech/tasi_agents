@@ -1,14 +1,29 @@
 # The final stage receives only files from the worker distribution allowlist.
-ARG API_IMAGE
+ARG API_IMAGE=python:3.12-slim-bookworm
+ARG EXECUTION_PYTHON_IMAGE=python:3.12-slim-bookworm
 FROM ${API_IMAGE} AS dependencies
-COPY worker_deps.py /build/worker_deps.py
+ARG INSTALL_DEV_WORKER_DEPS=false
+COPY docker/worker_deps.py /build/worker_deps.py
+COPY requirements.txt /build/requirements.txt
+RUN if [ "$INSTALL_DEV_WORKER_DEPS" = true ]; then \
+      python -I -B /build/worker_deps.py --requirements > /build/worker-requirements.txt \
+      && sed -E 's/^([[:alnum:]_.-]+)\[[^]]+\]/\1/' /build/requirements.txt > /build/worker-constraints.txt \
+      && python -m pip install --no-cache-dir -c /build/worker-constraints.txt -r /build/worker-requirements.txt; \
+    fi
 RUN python -I -B /build/worker_deps.py
 
-FROM python:3.12-slim-bookworm
-COPY --from=dependencies /worker-deps/ /usr/local/lib/python3.12/site-packages/
+FROM ${EXECUTION_PYTHON_IMAGE} AS apt-helper
+COPY docker/apt_space.c /build/apt_space.c
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends gcc libc6-dev \
+    && gcc -shared -fPIC -O2 -o /build/tasi-apt-space.so /build/apt_space.c
+
+FROM ${EXECUTION_PYTHON_IMAGE}
 RUN apt-get update \
     && apt-get install -y --no-install-recommends bubblewrap openssh-client libreoffice-writer libreoffice-calc libreoffice-impress fonts-noto-cjk \
     && rm -rf /var/lib/apt/lists/* \
     && soffice --version
+COPY --from=dependencies /worker-deps/ /usr/local/lib/python3.12/site-packages/
+COPY --from=apt-helper /build/tasi-apt-space.so /opt/tasi/tasi-apt-space.so
 ENV OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1 PIP_NO_INDEX=1
 RUN python -I -c "import fastapi,boto3,numpy,pandas,docx,pptx,regex,cryptography,redis,jieba,mcp; from mcp.server.fastmcp import FastMCP"

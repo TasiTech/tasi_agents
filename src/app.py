@@ -5,9 +5,8 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from src.api.security import AuthenticationMiddleware, AuthorizedRoute, allowed_origins
+from src.api.security import AuthenticationMiddleware, AuthorizedRoute, ConfiguredCORSMiddleware
 from src.agent.cron import CronServiceRegistry
 from src.agent import vm
 from src.agent.live_agent_queue import live_agent_queue
@@ -27,8 +26,9 @@ async def lifespan(app: FastAPI):
     from src.api.execution_nodes import configured_nodes
     from src.common.data_base import RedisClient
     from src.api.sys_api.user_api import _get_user_db_client
+    from src.common.log import apply_runtime_log_config
 
-    reload_global_config()
+    apply_runtime_log_config(reload_global_config())
     mesh = configured_nodes()
     node_id = os.getenv("TASI_EXECUTION_NODE_ID", "")
     if (mesh or node_id) and not isinstance(_get_user_db_client(), RedisClient):
@@ -73,10 +73,9 @@ app.router.route_class = AuthorizedRoute
 app.add_middleware(AuthenticationMiddleware)
 
 app.add_middleware(
-    CORSMiddleware,
-    allow_origins=allowed_origins(),
+    ConfiguredCORSMiddleware,
     allow_credentials=True,  # 支持cookie跨域
-    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["Content-Type", "Authorization", "X-CSRF-Token", "X-Tasi-Session"],
 )
 

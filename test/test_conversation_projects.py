@@ -59,6 +59,7 @@ def test_projects_create_group_move_and_preserve_conversations(server, runtime):
     assert summaries(alice, second)[fork.json()["session_id"]]["project_id"] == second
     assert move("other", None).status_code == 200
     assert client.delete(f"/history/projects/{second}", headers=alice).status_code == 200
+    assert client.delete(f"/history/projects/{second}", headers=alice).status_code == 404
     assert summaries(alice)[session]["project_id"] is None
     assert summaries(alice)["other"]["title"] == "Existing chat"
 

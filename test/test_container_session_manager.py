@@ -214,6 +214,27 @@ def test_runc_root_reservation_starts_uid_zero_worker(tmp_path, monkeypatch):
         assert kwargs["env"]["TASI_RUNC_ROOT"] == "1"
 
 
+def test_isolated_runc_root_reservations_use_distinct_uids_and_package_layers(tmp_path, monkeypatch):
+    (tmp_path / ".manager").mkdir()
+    monkeypatch.setattr(sm, "DATA", tmp_path)
+    monkeypatch.setenv("TASI_CONTAINER_RUNTIME", "runc")
+    monkeypatch.setenv("TASI_ROOT_LAYER", "a" * 64)
+    for name, value in (("VCPUS", "2"), ("MEMORY_MIB", "4096"), ("WORKSPACE_GIB", "10")):
+        monkeypatch.setenv("TASI_" + name, value)
+    service = sm.Manager(isolated_root=True)
+    config = {"agent_class": "LoopAgent"}
+    _, first = service.reserve({**request("a"), "config": config})
+    _, second = service.reserve({**request("b"), "config": config})
+    assert first.uid != second.uid and first.work != second.work and first.layer != second.layer
+    popen = Mock()
+    monkeypatch.setattr(sm.subprocess, "Popen", popen)
+    with first.start():
+        kwargs = popen.call_args.kwargs
+        assert kwargs["user"] == kwargs["group"] == first.uid
+        assert kwargs["env"]["TASI_RUNC_ROOT"] == "2"
+        assert kwargs["env"]["TASI_PACKAGE_DIR"] == str(first.layer)
+
+
 @pytest.mark.parametrize("kind", ["run", "run_native"])
 def test_selected_skills_are_removed_between_turns(manager, kind):
     req = {**request(), "type": kind, "config": {"agent_class": "LoopAgent"}}

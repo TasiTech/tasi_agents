@@ -170,9 +170,9 @@ class ToolsManager:
             if name.startswith("mcps."):
                 # ensure MCP tools are loaded
                 mcp_server_name = name.split(".", 1)[1]
-                from src.agent.tools.mcp_oauth import profiles
+                from src.agent.tools.mcp_oauth import grants, profiles
 
-                if mcp_server_name in profiles():
+                if mcp_server_name in profiles() or mcp_server_name in grants(self.user_id):
                     tools.extend(self.mcps_manager.oauth_tools(mcp_server_name))
                     continue
                 for tool in self.mcp_tools:

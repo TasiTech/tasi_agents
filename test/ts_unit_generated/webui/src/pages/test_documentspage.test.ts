@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 
 const SOURCE_FILE = "src/webui/src/pages/DocumentsPage.tsx";
-const EXPECTED_FUNCTIONS = ["DocumentsPage", "fmtTime", "isRenderable"];
+const EXPECTED_FUNCTIONS = ["DocumentsPage"];
 
 function readSource(): string {
   const projectRoot = process.env.PROJECT_ROOT;
@@ -42,15 +42,5 @@ describe(SOURCE_FILE, () => {
   it("function exists #0001: DocumentsPage", () => {
     const actual = extractFunctionNames(readSource());
     expect(actual).toContain("DocumentsPage");
-  });
-
-  it("function exists #0002: fmtTime", () => {
-    const actual = extractFunctionNames(readSource());
-    expect(actual).toContain("fmtTime");
-  });
-
-  it("function exists #0003: isRenderable", () => {
-    const actual = extractFunctionNames(readSource());
-    expect(actual).toContain("isRenderable");
   });
 });

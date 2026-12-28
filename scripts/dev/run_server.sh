@@ -3,21 +3,23 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd -- "${SCRIPT_DIR}/../.." && pwd)"
-DEFAULT_ARGS=(--host 127.0.0.1 --port 10706 --reload --workers 20)
+DEFAULT_ARGS=(--host 127.0.0.1 --port 10706 --workers 1)
 PYTHON_RUNTIME_CHECK='import sys; raise SystemExit(0 if (3, 12) <= sys.version_info[:2] < (3, 14) else 1)'
+source "$SCRIPT_DIR/execution.sh"
 
 usage() {
   cat <<'EOF'
 Usage:
-  ./scripts/dev/run_server.sh [APP_ARG...]
+  ./scripts/dev/run_server.sh [--sandbox docker|kata] [APP_ARG...]
 
-Start the backend API/WebSocket service for source development.
+Start the TASI execution controller, then the development API/WebSocket service.
+Use the mode from install_env.sh unless --sandbox explicitly selects the other runtime.
 
 Default app arguments:
   --host 127.0.0.1
   --port 10706
-  --reload
-  --workers 20
+  --workers 1
+  --reload except on WSL Windows-mounted workspaces, where it is opt-in
 
 Python resolution order:
   1. .venv/bin/python under the repository root
@@ -50,6 +52,7 @@ case "${1:-}" in
 esac
 
 cd "${PROJECT_ROOT}"
+dev_execution_args "$@"
 
 is_supported_python() {
   local candidate="$1"
@@ -62,22 +65,37 @@ is_supported_python() {
   "${candidate}" -c "${PYTHON_RUNTIME_CHECK}" >/dev/null 2>&1
 }
 
-if [[ -x "${PROJECT_ROOT}/.venv/bin/python" ]]; then
-  exec "${PROJECT_ROOT}/.venv/bin/python" -m src.app "${DEFAULT_ARGS[@]}" "$@"
+if is_supported_python "${PROJECT_ROOT}/.venv/bin/python"; then
+  python_cmd=("${PROJECT_ROOT}/.venv/bin/python")
+elif command -v uv >/dev/null 2>&1; then
+  python_cmd=(uv run python)
+elif is_supported_python python3; then
+  python_cmd=(python3)
+elif is_supported_python python; then
+  python_cmd=(python)
+else
+  echo "Python 3.12 or 3.13 is required. Run ./scripts/dev/install_env.sh first." >&2
+  exit 127
 fi
-
-if command -v uv >/dev/null 2>&1; then
-  exec uv run python -m src.app "${DEFAULT_ARGS[@]}" "$@"
+dev_use_local_docker
+dev_check_docker
+if ! docker image inspect "tasi-agents/execution-controller:$DEV_IMAGE_TAG" "tasi-agents/execution-worker:$DEV_IMAGE_TAG" >/dev/null 2>&1; then
+  echo "Execution images are missing. Run ./scripts/dev/install_env.sh --sandbox $DEV_SANDBOX." >&2
+  exit 1
 fi
-
-if is_supported_python python3; then
-  exec python3 -m src.app "${DEFAULT_ARGS[@]}" "$@"
+dev_start_controller
+if [[ -f workspace/.tasi-startup.json ]]; then
+  startup_values="$("${python_cmd[@]}" src/common/startup_settings.py dev)"
+  while IFS='=' read -r key value; do
+    case "$key" in
+      API_PORT) DEFAULT_ARGS+=(--port "$value"); export TASI_INTERNAL_API_PORT="$value" ;;
+      API_BIND_HOST) DEFAULT_ARGS+=(--host "$value") ;;
+    esac
+  done <<< "$startup_values"
 fi
-
-if is_supported_python python; then
-  exec python -m src.app "${DEFAULT_ARGS[@]}" "$@"
+if [[ -z "${WSL_DISTRO_NAME:-${WSL_INTEROP:-}}" || ! "$PROJECT_ROOT" =~ ^/mnt/[a-zA-Z]/ ]]; then
+  DEFAULT_ARGS+=(--reload)
 fi
-
-echo "No supported Python runtime was found. Run ./scripts/dev/install_env.sh first." >&2
-echo "Required: Python 3.12 or 3.13." >&2
-exit 127
+export TASI_DEV_OAUTH_PORT="${TASI_DEV_OAUTH_PORT:-${WEBUI_PORT:-5173}}"
+export TASI_MCP_OAUTH_MANAGED_KEY="${TASI_MCP_OAUTH_MANAGED_KEY:-true}"
+exec "${python_cmd[@]}" -m src.app "${DEFAULT_ARGS[@]}" "${DEV_APP_ARGS[@]}"

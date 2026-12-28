@@ -84,14 +84,24 @@ def _copy_missing_tree(source: Path, destination: Path) -> None:
             shutil.copy2(child, target)
 
 
+def get_user_skills_path(user_id: Optional[str], *, create: bool = False) -> Optional[Path]:
+    base = get_workspace_base_path()
+    if base is None:
+        return None
+    owner = base / normalize_user_id(user_id)
+    target = owner / "skills"
+    if any(path.is_symlink() or path.is_junction() for path in (owner, target)):
+        raise PermissionError("Personal skill directories cannot be links")
+    if create:
+        target.mkdir(parents=True, exist_ok=True)
+    return target
+
+
 def sync_user_resource_dir(user_id: Optional[str], resource_name: str, *, create: bool = True) -> Optional[Path]:
     if resource_name == "skills":
-        base = get_workspace_base_path()
-        if base is not None:
-            owner = base / normalize_user_id(user_id)
-            if any(path.is_symlink() or path.is_junction() for path in (owner, owner / "skills")):
-                raise PermissionError("Personal skill directories cannot be links")
-    target = get_user_workspace_subdir(user_id, resource_name, create=create)
+        target = get_user_skills_path(user_id, create=create)
+    else:
+        target = get_user_workspace_subdir(user_id, resource_name, create=create)
     if target is None:
         return None
 

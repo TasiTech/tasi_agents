@@ -14,7 +14,7 @@ from src.agent.base_agent import (
 )
 from src.agent.prompt_builder import build_agent_prompt
 from src.agent.loop_agent import _REASONING_ARG_KEYS
-from src.agent.loop_agent import LoopAgent
+from src.agent.loop_agent import DEFAULT_TOOL_ITERATIONS, LoopAgent
 from src.agent.tools.base_tool import ToolResult
 from src.common.messages import ChunkMessage
 
@@ -436,6 +436,56 @@ def test_loop_agent_generates_fallback_summary_when_tool_call_exhausts_iteration
     expected = summary or "本轮已达到工具执行轮次上限，已获取的工具结果见上方。"
     assert [chunk.content for chunk in chunks if chunk.chunk_type == "final_chunk"] == [expected]
     assert persisted == {"content": expected, "reasoning_content": ""}
+
+
+@pytest.mark.parametrize("explicit_limit", [False, True])
+def test_loop_repairs_failed_process_at_the_default_budget_only(explicit_limit):
+    agent = object.__new__(LoopAgent)
+    _prepare_loop_agent_for_generate(agent)
+    agent._max_iterations = DEFAULT_TOOL_ITERATIONS
+    if explicit_limit:
+        agent.args["max_iterations"] = DEFAULT_TOOL_ITERATIONS
+    agent._select_starting_skills = lambda *args: []
+    agent._generate_followup_questions = lambda *args, **kwargs: []
+    agent._persist_session_assistant_message = lambda *args, **kwargs: None
+    calls = []
+    executions = []
+
+    def model(messages, *, with_tools=True, **kwargs):
+        calls.append(with_tools)
+        if not with_tools:
+            return [_stream_chunk(content="Report ready.", finish_reason="stop")]
+        if len(calls) == DEFAULT_TOOL_ITERATIONS + 1:
+            assert "correcting the failed tool call" in messages[0]["content"]
+            assert "chart API" in messages[-1]["content"]
+        return [_tool_call_chunk(arguments=json.dumps({"text": str(len(calls))}))]
+
+    def execute(call):
+        executions.append(json.loads(call["function"]["arguments"])["text"])
+        if len(executions) == DEFAULT_TOOL_ITERATIONS:
+            return ToolResult.from_process(1, "", "chart API", error="chart API")
+        return ToolResult(success=True, content="Verified output")
+
+    agent._call_llm = model
+    agent._execute_tool = execute
+    text = "".join(chunk.content for chunk in agent.generate("Generate the report") if chunk.data_type == "text")
+    if explicit_limit:
+        assert calls == [True] * DEFAULT_TOOL_ITERATIONS
+        assert "还有工具步骤未执行成功" in text
+    else:
+        assert calls == [True] * (DEFAULT_TOOL_ITERATIONS + 1) + [False]
+        assert executions == [str(i) for i in range(1, DEFAULT_TOOL_ITERATIONS + 2)]
+        assert text == "Report ready."
+
+
+def test_loop_summary_discards_a_promise_accompanying_a_serialized_call():
+    agent = object.__new__(LoopAgent)
+    _prepare_loop_agent_for_generate(agent)
+    agent._call_llm = lambda *args, **kwargs: [
+        _stream_chunk(content="I'll fix the chart and regenerate it."),
+        _stream_chunk(finish_reason="tool_call_unavailable"),
+    ]
+    assert list(agent.make_summary("Make a report", "System")) == []
 
 
 def test_loop_agent_skips_summary_when_tool_result_gets_final_answer() -> None:

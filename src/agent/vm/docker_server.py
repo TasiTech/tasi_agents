@@ -49,9 +49,14 @@ class SessionConnector:
 
 async def main():
     os.umask(0o077)
+    owner = os.getenv("TASI_DEV_EXECUTION_SOCKET_UID")
+    socket_uid = int(owner) if owner is not None else None
+    if socket_uid is not None and not 0 <= socket_uid < 2**32 - 1:
+        raise ValueError("Invalid development socket owner")
     backend = DockerBackend(image=os.environ["TASI_WORKER_IMAGE"], resources=DEFAULT_RESOURCES,
                             deployment=os.environ["TASI_DEPLOYMENT_ID"],
-                            sandbox_mode=os.getenv("TASI_DOCKER_RUNTIME", "kata"))
+                            sandbox_mode=os.getenv("TASI_DOCKER_RUNTIME", "kata"),
+                            allow_native=socket_uid is None)
     limits = NodeLimits()
     node = VMNode("/var/lib/tasi-execution", backend, limits,
                   resource_caps={"vcpus": 4, "memory_mib": 8192, "data_gib": 20})
@@ -68,8 +73,10 @@ async def main():
         if path.is_socket():
             path.unlink()
         endpoint = await asyncio.start_unix_server(service.handle, path=path, limit=MAX_LINE)
-        path.chmod(0o600)
         async with endpoint:
+            path.chmod(0o600)
+            if socket_uid is not None:
+                os.chown(path, socket_uid, -1)
             while not stop.is_set():
                 await asyncio.to_thread(node.reap)
                 with contextlib.suppress(TimeoutError):

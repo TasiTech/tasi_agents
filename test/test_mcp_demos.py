@@ -141,8 +141,16 @@ def test_vm_catalog_and_explicit_selection(runtime, monkeypatch):
 
 
 def test_data_access_lists_demo_connections_without_enabling_them(runtime, monkeypatch):
+    from src.agent.tools.workspace_paths import get_user_workspace_subdir
+
     saved = {"mcp_servers": {"demo_stdio": {"command": "python", "args": ["--token", "private-argument"]}}}
-    monkeypatch.setattr(ToolsManager, "get_instance", lambda **kwargs: SimpleNamespace(load_mcp_configs=lambda: saved))
+    directory = get_user_workspace_subdir("alice", "mcps", create=True)
+    (directory / "mcp_config.json").write_text(json.dumps(saved), encoding="utf-8")
+
+    def refuse_tools(**kwargs):
+        pytest.fail("Reading saved MCP connections must not initialize tools")
+
+    monkeypatch.setattr(ToolsManager, "get_instance", refuse_tools)
     monkeypatch.setenv("TASI_VM_USERS", "alice")
     config = asyncio.run(get_mcps_api("alice"))
     assert config.mcp_configs == redact_config(saved)

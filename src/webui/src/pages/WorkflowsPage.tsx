@@ -586,8 +586,13 @@ export default function WorkflowsPage({ api, userId, tr }: WorkflowsPageProps): 
   }, [api, userId]);
 
   useEffect(() => {
-    void Promise.allSettled([loadAgents(), loadKbs(), loadTools(), loadSkills()]);
-  }, [loadAgents, loadKbs, loadTools, loadSkills]);
+    void loadAgents();
+  }, [loadAgents]);
+
+  const editorOpen = workflowEditorMode !== "list";
+  useEffect(() => {
+    if (editorOpen) void Promise.allSettled([loadKbs(), loadTools(), loadSkills()]);
+  }, [editorOpen, loadKbs, loadTools, loadSkills]);
 
   const loadWorkflowIntoEditor = (selected: { name: string; config: Record<string, unknown> }): void => {
     const workflow = asRecord(selected.config.workflow);

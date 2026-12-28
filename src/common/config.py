@@ -10,6 +10,7 @@ from urllib.parse import unquote, urlparse
 
 import yaml
 from pydantic import BaseModel, UUID4, TypeAdapter
+from .startup_settings import IDENTITY_FIELDS, read_profile
 
 
 DEFAULT_WORKSPACE_DIRNAME = "workspace"
@@ -100,6 +101,15 @@ CONFIG_ENV_OVERRIDES: dict[str, tuple[str, ...]] = {
     "IMAGE_TIMEOUT": ("image", "params", "timeout"),
     "IMAGE_API_FORMAT": ("image", "params", "api_format"),
     "DEFAULT_LIVE_MODEL": ("default_live_model",),
+    "TASI_SESSION_TTL": ("access", "session_seconds"),
+    "TASI_COOKIE_SECURE": ("access", "secure_cookies"),
+    "TASI_ALLOWED_ORIGINS": ("access", "allowed_origins"),
+    "TASI_ALLOW_REGISTRATION": ("access", "allow_registration"),
+    "TASI_INTERNAL_API_PORT": ("knowledge_base", "internal_api_port"),
+    "TASI_KB_ACCESS_TOKEN": ("knowledge_base", "access_token"),
+    "TASI_ONLYOFFICE_URL": ("office_preview", "viewer_url"),
+    "TASI_ONLYOFFICE_SOURCE_URL": ("office_preview", "storage_url"),
+    "TASI_ONLYOFFICE_JWT_SECRET": ("office_preview", "jwt_secret"),
 }
 REPLACE_ON_OVERRIDE_TOP_LEVEL_KEYS = {"llms", "live_models"}
 REMOVED_LLM_CONFIG_FIELDS = {
@@ -109,6 +119,13 @@ REMOVED_LLM_CONFIG_FIELDS = {
     "supports_tool_choice",
     "max_tokens",
 }
+LLM_GENERATION_LIMITS = {
+    "temperature": (0, 2),
+    "top_p": (0, 1),
+    "max_completion_tokens": (1, 2**31 - 1),
+    "frequency_penalty": (-2, 2),
+    "presence_penalty": (-2, 2),
+}
 LLM_CONFIG_FIELD_NAMES = {
     "vendor",
     "provider",
@@ -116,6 +133,7 @@ LLM_CONFIG_FIELD_NAMES = {
     "api_key",
     "headers",
     "extra_body",
+    "generation",
     "timeout",
     "stream_timeout",
     "max_retries",
@@ -142,8 +160,11 @@ PRESERVED_CONFIG_SECTIONS = {
     "rerank",
     "image",
     "live_models",
+    "access",
+    "office_preview",
 }
 _DOTENV_LOADED = False
+_boot_profile: dict[str, Any] = {}
 _DRIVE_PATH = re.compile(r"^[A-Za-z]:[\\/]")
 
 
@@ -237,12 +258,12 @@ def _load_dotenv_file() -> None:
     _DOTENV_LOADED = True
 
     candidate_paths = []
-    runtime_root = os.getenv("RUNTIME_ROOT")
-    if runtime_root:
-        candidate_paths.append(get_runtime_root() / ".env")
-    if getattr(sys, "frozen", False):
-        candidate_paths.append(Path(sys.executable).resolve().parent / ".env")
-    candidate_paths.extend([_source_root() / ".env", Path.cwd() / ".env"])
+    if os.getenv("TASI_DISABLE_DOTENV") != "1":
+        if os.getenv("RUNTIME_ROOT"):
+            candidate_paths.append(get_runtime_root() / ".env")
+        if getattr(sys, "frozen", False):
+            candidate_paths.append(Path(sys.executable).resolve().parent / ".env")
+        candidate_paths.extend([_source_root() / ".env", Path.cwd() / ".env"])
 
     seen_paths: set[Path] = set()
     for dotenv_path in candidate_paths:
@@ -266,6 +287,10 @@ def _load_dotenv_file() -> None:
                 if not key or key.startswith("#"):
                     continue
                 os.environ.setdefault(key, _unquote_dotenv_value(value))
+    _boot_profile.update(read_profile())
+    for key in IDENTITY_FIELDS | {"RUNTIME_ROOT", "CONFIG_FILE"}:
+        if key in _boot_profile:
+            os.environ[key] = _boot_profile[key]
 
 
 def _resolve_default_config_path() -> Path:
@@ -715,10 +740,14 @@ def compact_config(config: Dict[str, Any] | None) -> Dict[str, Any]:
     log_config = _as_dict(compacted.get("log"))
     log_level = str(log_config.get("log_level") or effective["log"]["log_level"] or DEFAULT_LOG_LEVEL)
     compacted["log"] = {"log_level": log_level}
+    if log_config.get("log_path"):
+        compacted["log"]["log_path"] = log_config["log_path"]
 
     database_config = _as_dict(compacted.get("database"))
     database_type = str(database_config.get("type") or effective["database"]["type"] or "sqlite")
     compacted["database"] = {"type": database_type}
+    if database_type == "sqlite" and _as_dict(database_config.get("sqlite")).get("db_path"):
+        compacted["database"]["sqlite"] = database_config["sqlite"]
     if database_type == "redis":
         redis_config = _as_dict(database_config.get("redis")) or _as_dict(effective["database"].get("redis"))
         if redis_config:
@@ -767,6 +796,8 @@ def load_file_env_config() -> Dict[str, Any]:
     file_config = _deep_merge_config(base_config, workspace_config)
     _apply_runtime_env_overrides(file_config)
     _apply_named_env_overrides(file_config)
+    if "database" in _boot_profile:
+        file_config["database"] = deepcopy(_boot_profile["database"])
     return build_effective_config(file_config)
 
 
@@ -776,10 +807,8 @@ def load_local_config(*, include_database: bool = True):
         runtime_config = read_runtime_config()
         if runtime_config:
             effective_config = _deep_merge_config(effective_config, runtime_config)
-            _apply_live_model_env_overrides(effective_config)
-            default_live_model = os.getenv("DEFAULT_LIVE_MODEL")
-            if default_live_model not in (None, ""):
-                effective_config["default_live_model"] = _parse_env_value(default_live_model)
+            if "database" in _boot_profile:
+                effective_config["database"] = deepcopy(_boot_profile["database"])
             effective_config = build_effective_config(effective_config)
     return effective_config
 
@@ -803,6 +832,14 @@ def read_local_config() -> Dict[str, Any]:
     return load_local_config() or {}
 
 
+def named_setting(section: str, key: str, env_name: str, default: Any = None) -> Any:
+    overrides = _as_dict(_settings_overrides.get(section))
+    if key in overrides:
+        return overrides[key]
+    value = os.getenv(env_name)
+    return value if value is not None else _as_dict(g_config.get(section)).get(key, default)
+
+
 def write_local_config(config: Dict[str, Any]) -> Dict[str, Any]:
     config_path = get_local_config_path()
     config_path.parent.mkdir(parents=True, exist_ok=True)
@@ -811,20 +848,18 @@ def write_local_config(config: Dict[str, Any]) -> Dict[str, Any]:
     with config_path.open("w", encoding="utf-8") as file_obj:
         yaml.safe_dump(compacted_config, file_obj, sort_keys=False, allow_unicode=True)
 
-    g_config.clear()
-    g_config.update(load_local_config())
-    try:
-        from src.agent.providers.llm import registry as llm_registry
-
-        llm_registry._PROVIDER_CACHE.clear()
-    except Exception:
-        pass
-    return g_config
+    return reload_global_config()
 
 
 def reload_global_config(*, include_database: bool = True) -> Dict[str, Any]:
+    runtime = read_runtime_config() if include_database else {}
+    if "database" in _boot_profile:
+        runtime = {**runtime, "database": _boot_profile["database"]}
+    next_config = build_effective_config(_deep_merge_config(load_file_env_config(), runtime))
+    _settings_overrides.clear()
+    _settings_overrides.update(runtime)
     g_config.clear()
-    g_config.update(load_local_config(include_database=include_database))
+    g_config.update(next_config)
     try:
         from src.agent.providers.llm import registry as llm_registry
 
@@ -834,4 +869,5 @@ def reload_global_config(*, include_database: bool = True) -> Dict[str, Any]:
     return g_config
 
 
+_settings_overrides: dict[str, Any] = {}
 g_config = load_local_config(include_database=False)

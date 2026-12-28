@@ -20,6 +20,8 @@ from fastapi.routing import APIRoute
 from starlette.datastructures import FormData, QueryParams
 from starlette.requests import HTTPConnection
 from starlette.responses import JSONResponse
+from fastapi.middleware.cors import CORSMiddleware
+from src.common.config import named_setting
 
 
 SESSION_COOKIE = "tasi_session"
@@ -31,6 +33,8 @@ RENEWAL_REQUIRED = "X-Tasi-Session-Expired"
 RENEWAL_PATH = "/user/session/refresh"
 PUBLIC_ROUTES = {
     ("GET", "/"), ("GET", "/agent/oauth/callback"), ("POST", "/user/login"), ("POST", "/user/register"),
+    ("GET", "/file/onlyoffice/source"),  # This route authenticates the Docs outbox JWT and file grant.
+    ("GET", "/settings/brand"),
 }
 ADMIN_USER_ROUTES = {"/user/list", "/user/phones", "/user/delete", "/user/reset_password"}
 _principal: ContextVar[dict | None] = ContextVar("authenticated_user", default=None)
@@ -56,7 +60,7 @@ def _digest(value: str) -> str:
 
 
 def session_ttl() -> int:
-    return max(300, min(int(os.getenv("TASI_SESSION_TTL", "28800")), 86400))
+    return max(300, min(int(named_setting("access", "session_seconds", "TASI_SESSION_TTL", 28800)), 86400))
 
 
 def _session_record(user: dict, ttl: int) -> dict:
@@ -85,7 +89,7 @@ def revoke_session(token: str, renewal_id: str = "") -> None:
 
 
 def _set_cookie(response, name, value, ttl, *, httponly):
-    secure = os.getenv("TASI_COOKIE_SECURE", "true").lower() != "false"
+    secure = str(named_setting("access", "secure_cookies", "TASI_COOKIE_SECURE", True)).lower() != "false"
     response.set_cookie(name, value, max_age=ttl, httponly=httponly, secure=secure, samesite="strict", path="/")
     response.headers["Cache-Control"] = "no-store"
 
@@ -124,10 +128,17 @@ def refresh_browser_session(response: Response, actor: dict) -> None:
 
 
 def allowed_origins() -> list[str]:
-    origins = [value.strip().rstrip("/") for value in os.getenv("TASI_ALLOWED_ORIGINS", "").split(",") if value.strip()]
+    values = named_setting("access", "allowed_origins", "TASI_ALLOWED_ORIGINS", "")
+    values = values if isinstance(values, list) else str(values).replace("\n", ",").split(",")
+    origins = [value.strip().rstrip("/") for value in values if value.strip()]
     if "*" in origins:
         raise RuntimeError("TASI_ALLOWED_ORIGINS must list explicit origins")
     return origins
+
+
+class ConfiguredCORSMiddleware(CORSMiddleware):
+    def is_allowed_origin(self, origin: str) -> bool:
+        return origin in allowed_origins()
 
 
 def check_origin(connection: HTTPConnection) -> None:
@@ -256,7 +267,9 @@ class AuthenticationMiddleware:
             if (method, path) in PUBLIC_ROUTES or preflight:
                 if method == "POST":
                     check_origin(connection)
-                if path == "/user/register" and os.getenv("TASI_ALLOW_REGISTRATION", "false").lower() != "true":
+                if path == "/user/register" and str(named_setting(
+                    "access", "allow_registration", "TASI_ALLOW_REGISTRATION", False,
+                )).lower() != "true":
                     raise HTTPException(403, "Registration is disabled")
                 return await self.app(scope, receive, send)
             if (method, path) == ("POST", "/chat/embed"):
@@ -346,7 +359,10 @@ class AuthorizedRoute(APIRoute):
                 "/llm/update_llm_configs", "/agent/update_mcp_configs"
             }:
                 require_admin()
-            self_only = request.url.path == "/user/profile"
+            self_only = request.url.path in {
+                "/user/profile", "/user/personalization", "/user/personalization/suggestions",
+                "/user/personalization/learned",
+            }
             params = list(request.query_params.multi_items())
             params = [(key, bind_user_id(value, actor=key == "actor_user_id", self_only=self_only)
                        if key in {"user_id", "actor_user_id"} else value) for key, value in params]

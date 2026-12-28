@@ -19,12 +19,33 @@ export function storeRememberedUsername(username: string): void {
 
 type BrowserPasswordCredential = new (data: { id: string; password: string }) => Credential;
 
+function passwordCredentialConstructor(): BrowserPasswordCredential | undefined {
+  if (!window.isSecureContext) return undefined;
+  return (window as Window & { PasswordCredential?: BrowserPasswordCredential }).PasswordCredential;
+}
+
 export async function requestPasswordSave(username: string, password: string): Promise<void> {
-  const PasswordCredential = (window as Window & { PasswordCredential?: BrowserPasswordCredential }).PasswordCredential;
-  if (!window.isSecureContext || !PasswordCredential || !navigator.credentials?.store) return;
+  const PasswordCredential = passwordCredentialConstructor();
+  if (!PasswordCredential || !navigator.credentials?.store) return;
   try {
     await navigator.credentials.store(new PasswordCredential({ id: username, password }));
   } catch {
     // The browser's save prompt and autocomplete remain available independently.
+  }
+}
+
+export async function readSavedPassword(
+  username: string,
+  signal: AbortSignal,
+  mediation: "silent" | "optional" = "silent",
+): Promise<string> {
+  if (!username || !passwordCredentialConstructor() || !navigator.credentials?.get) return "";
+  try {
+    const options: CredentialRequestOptions & { password: true } = { password: true, mediation, signal };
+    const credential = await navigator.credentials.get(options) as (Credential & { password?: string }) | null;
+    if (signal.aborted || credential?.type !== "password" || credential.id !== username) return "";
+    return typeof credential.password === "string" ? credential.password : "";
+  } catch {
+    return "";
   }
 }

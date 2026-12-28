@@ -68,6 +68,54 @@ def test_mcp_certificate_only_roundtrips_as_configured_and_is_bound_to_service(r
     assert "ca_cert_configured" not in asyncio.run(get_mcps_api("alice")).mcp_configs["mcp_servers"]["cert"]
 
 
+def test_edit_mcp_service_preserves_masked_values_and_updates_only_that_service(runtime, monkeypatch):
+    monkeypatch.setenv("TASI_VM_USERS", "alice")
+    pem, _ = make_certificate()
+    discovery = []
+
+    def discover(user, servers):
+        discovery.append(servers)
+        return {name: [{"remote_name": "read", "description": "Read", "parameters": {}}] for name in servers}
+
+    monkeypatch.setattr(mcp_catalog, "_request", discover)
+
+    def save(servers, **options):
+        return asyncio.run(update_mcp_configs_api(UpdateMcpConfigsRequest(
+            user_id="alice", mcp_configs={"mcp_servers": servers}, **options,
+        )))
+
+    headers = {"Authorization": "Bearer stored", "X-Tenant": "fixture"}
+    remote = {"type": "streamable-http", "url": "https://example.org/mcp", "headers": headers,
+              "ssl_verify": "custom", "ca_cert": pem, "sse_read_timeout": 45}
+    local = {"type": "stdio", "command": "python", "args": ["-m", "local_mcp"], "env": {"TOKEN": "fixture"}}
+    assert save({"remote": remote, "local": local}).result_code == 0
+
+    url = "https://example.org/new-mcp"
+    assert save({"remote": {"url": url, "headers": {}}}, service_name="remote").result_code == 0
+    assert set(discovery[-1]) == {"remote"}
+    assert discovery[-1]["remote"]["url"] == url
+    assert discovery[-1]["remote"]["headers"] == headers
+    assert discovery[-1]["remote"]["ca_cert"] == pem
+    public = asyncio.run(get_mcps_api("alice")).mcp_configs["mcp_servers"]
+    assert public["remote"]["sse_read_timeout"] == 45
+
+    assert save({"remote": {"headers": {"X-Tenant": "new"}}}, service_name="remote").result_code == 0
+    assert discovery[-1]["remote"]["headers"] == {"X-Tenant": "new"}
+    assert save({"remote": {}}, service_name="remote", clear_fields=["headers"]).result_code == 0
+    assert "headers" not in discovery[-1]["remote"]
+    assert save({"remote": {"type": "stdio", "command": "python", "args": ["-m", "new_mcp"]}},
+                service_name="remote").result_code == 0
+    assert not ({"url", "ca_cert", "ssl_verify"} & discovery[-1]["remote"].keys())
+
+    tools = {tool.mcp_server_name: tool for tool in mcp_catalog.saved_tools("alice")}
+    assert mcp_catalog.approved_connection("alice", tools["local"]) == local
+    public = asyncio.run(get_mcps_api("alice")).mcp_configs["mcp_servers"]
+    assert public["local"]["env_configured"] and not public["local"]["env"]
+    with pytest.raises(HTTPException) as exc:
+        save({"missing": {}}, service_name="missing")
+    assert exc.value.status_code == 404
+
+
 @pytest.mark.parametrize("config", [
     {"type":"stdio", "ssl_verify":"insecure"}, {"url":"http://example.org/mcp", "ssl_verify":"insecure"},
     {"url":"https://example.org/mcp", "ssl_verify":False},

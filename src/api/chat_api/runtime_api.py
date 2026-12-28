@@ -8,7 +8,7 @@ from pydantic import BaseModel, Field
 from src.api.security import AuthorizedRoute, bind_user_id, current_user, require_admin
 from src.common.messages import AppRequestMessage
 from src.api.base_api import BaseRequest
-from src.agent.runtime.models import RuntimeSettings, UsageQuota
+from src.agent.runtime.models import RunConcurrency, RuntimeSettings, UsageQuota
 from src.agent.runtime.service import run_service
 from src.agent.runtime.store import RunCapacity, RunConflict
 from src.agent.runtime.policy import pending_approvals, decide, clear_grants
@@ -26,9 +26,9 @@ def owner(user_id=""):
     return actor["user_id"]
 
 
-def invoke(function, *args):
+def invoke(function, *args, **kwargs):
     try:
-        return function(*args)
+        return function(*args, **kwargs)
     except KeyError as exc:
         raise HTTPException(404, "Resource not found") from exc
     except RunConflict as exc:
@@ -43,12 +43,22 @@ class StartRun(AppRequestMessage):
     client_request_id: str = Field(default="", max_length=128)
 
 
+class FollowupMessage(BaseModel):
+    client_request_id: str = Field(min_length=1, max_length=128)
+    text: str = Field(min_length=1, max_length=16000)
+    agent_name: str = Field(default="", max_length=256)
+
+
 class Decision(BaseModel):
     decision: str
 
 
 class RuntimePolicyRequest(BaseRequest):
     settings: RuntimeSettings
+
+
+class RunConcurrencyRequest(BaseRequest):
+    limits: RunConcurrency
 
 
 class QuotaRequest(BaseRequest):
@@ -59,13 +69,15 @@ class QuotaRequest(BaseRequest):
 def start_run(req: StartRun):
     user = owner(req.user_id)
     message = req.message
+    if req.attachment_ids and (not message or not (message.text or "").strip() or message.audio):
+        raise HTTPException(422, "Attachments require a text message")
     if req.queue_live_task and (
         not message or not (message.text or "").strip() or message.audio or message.image or message.images
     ):
         raise HTTPException(422, "A Live Agent task requires a text request")
     request = AppRequestMessage.model_validate(req.model_dump(exclude={"client_request_id"}))
     request.user_id = user
-    return invoke(run_service.start, request, req.client_request_id)
+    return invoke(run_service.start, request, req.client_request_id, personalize=True)
 
 
 @router.get("/runs")
@@ -89,6 +101,15 @@ def events(run_id: str, user_id: str = "", after: int = Query(default=0, ge=0)):
 @router.post("/runs/{run_id}/cancel")
 def cancel_run(run_id: str, user_id: str = ""):
     return invoke(run_service.cancel, owner(user_id), run_id)
+
+
+@router.post("/runs/{run_id}/messages", status_code=202)
+def add_run_message(run_id: str, req: FollowupMessage, user_id: str = ""):
+    from src.agent.chat_routing import AUTO_AGENT, requested_name
+
+    name = requested_name(req.agent_name)
+    return invoke(run_service.add_followup, owner(user_id), run_id, req.client_request_id, req.text,
+                  "" if name == AUTO_AGENT else name)
 
 
 @router.post("/run_requests/{request_id}/cancel")
@@ -128,6 +149,12 @@ def runtime_settings():
 def save_runtime_settings(req: RuntimePolicyRequest):
     require_admin()
     return {"settings": invoke(run_service.store().save_settings, req.settings)}
+
+
+@router.patch("/runtime_settings/concurrency")
+def save_run_concurrency(req: RunConcurrencyRequest):
+    require_admin()
+    return {"settings": invoke(run_service.store().save_concurrency, req.limits)}
 
 
 def usage_user(user_id):

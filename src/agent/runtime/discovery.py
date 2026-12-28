@@ -3,9 +3,10 @@ import json
 import re
 
 from src.agent.tools.base_tool import BaseTool, ToolResult
+from src.agent.tools.shell_tool import SHELL_CONTROL_TOOLS, shell_controls_available
 
-CORE = {"read_file", "list_dir", "search_files", "inspect_artifact", "shell_output", "shell_kill", "kb_search",
-        "programmatic_mcp", "live_task_queue", "update_plan", "present_files"}
+CORE = {"read_file", "list_dir", "search_files", "inspect_artifact", "kb_search",
+        "programmatic_mcp", "live_task_queue", "update_plan", "present_files"} | SHELL_CONTROL_TOOLS
 
 
 def tokens(text):
@@ -58,8 +59,13 @@ class ToolCatalog:
         self.search = search if self.deferred and action(search, settings) != "deny" else None
         self.enabled = bool(self.search)
 
+    def _available_tools(self):
+        if shell_controls_available():
+            return self.tools
+        return [tool for tool in self.tools if tool.name not in SHELL_CONTROL_TOOLS]
+
     def visible(self):
-        tools = [tool for tool in self.tools if tool.name not in self.deferred or tool.name in self.loaded]
+        tools = [tool for tool in self._available_tools() if tool.name not in self.deferred or tool.name in self.loaded]
         return tools + [tool for tool in (self.skill_loader, self.search) if tool]
 
     def find(self, name):
@@ -91,7 +97,7 @@ class ToolCatalog:
         query = query.strip().lower()
         terms = tokens(query)
         scored = []
-        for tool in self.tools:
+        for tool in self._available_tools():
             if available is not None and tool.name not in available:
                 self.loaded.discard(tool.name)
                 continue

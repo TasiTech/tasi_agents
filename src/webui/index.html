@@ -6,12 +6,24 @@
     <title></title>
     <script>
       (() => {
-        let name = "TASI Agents";
         try {
           const brand = JSON.parse(localStorage.getItem("tasi_webui_brand") || "null");
-          if (typeof brand?.name === "string" && brand.name.trim()) name = brand.name.trim();
+          const name = typeof brand?.name === "string" ? brand.name.trim() : "";
+          if (name && name !== "TASI Agents") document.title = name;
         } catch { /* Storage may be unavailable. */ }
-        document.title = name;
+        // Start before the application bundle loads, even for signed-out visitors.
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), 3000);
+        window.tasiBrandRequest = fetch("/api/settings/brand", {
+          credentials: "omit", cache: "no-store", signal: controller.signal,
+        }).then(async response => {
+          if (!response.ok) return null;
+          const { brand } = await response.json();
+          if (!brand || typeof brand !== "object" || Array.isArray(brand)) return null;
+          const name = typeof brand.name === "string" ? brand.name.trim() : "";
+          if (name) document.title = name;
+          return brand;
+        }).catch(() => null).finally(() => clearTimeout(timeout));
       })();
     </script>
   </head>

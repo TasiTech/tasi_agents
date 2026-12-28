@@ -1,6 +1,7 @@
 """Real VM turn protocol, with a temporary workspace and an offline test model."""
 import asyncio
-from contextlib import ExitStack, contextmanager
+import base64
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 import hashlib
 import json
 import os
@@ -60,6 +61,28 @@ def test_policy_and_provider_boundaries(monkeypatch):
     monkeypatch.delenv("TASI_VM_HOST", raising=False)
     with pytest.raises(RuntimeError, match="unavailable"):
         wire.connect()
+
+
+def test_vm_auxiliary_model_failure_returns_an_error_barrier_and_keeps_the_channel_usable():
+    from src.agent.vm.model_stream import TurnStream
+
+    platform, guest = socket.socketpair()
+    with platform, guest, platform.makefile("rb") as reader, guest.makefile("rb") as replies:
+        platform.settimeout(2)
+        guest.settimeout(2)
+        with closing(TurnStream(platform, reader, threading.Event())) as frames:
+            def unavailable(*_):
+                raise TimeoutError("model unavailable")
+
+            frames.start(unavailable, {"stream": False, "arguments": {"auxiliary": True}})
+            frames._wait()
+            assert wire.read(replies) == {"type": "end", "error": True}
+
+            frames.start(lambda _, emit: emit({"type": "delta", "value": {"choices": []}}),
+                         {"stream": True, "arguments": {}})
+            frames._wait()
+            assert wire.read(replies)["type"] == "delta"
+            assert wire.read(replies) == {"type": "end"}
 
 
 def test_vm_tool_picker_matches_worker(runtime, monkeypatch):
@@ -232,6 +255,55 @@ def test_vm_history_tracks_reply_offsets_without_changing_stream(runtime, monkey
     assert answer["reasoning_content"] == "检查复核"
 
 
+def test_vm_citations_are_saved_with_the_matching_reply(runtime, monkeypatch):
+    from src.common.history import load_history_records
+    from src.common.messages import ChunkMessage
+
+    monkeypatch.setenv("TASI_VM_USERS", "alice")
+    app = RemoteApp(request(), {"agent_class": "LoopAgent"})
+    sources = [{"id": "cite_1_used", "content": "Original paragraph"},
+               {"id": "cite_2_unused", "content": "Other paragraph"}]
+    chunks = [
+        ChunkMessage(chunk_type="final_chunk", data_type="citations", content=json.dumps(sources), time="now"),
+        ChunkMessage(chunk_type="final_chunk", data_type="text", content="Verified.[^cite_1_used]", time="now"),
+    ]
+    monkeypatch.setattr(app, "_sandbox_chunks", lambda *args: (chunk for chunk in chunks))
+    list(app.run())
+
+    answer, = [record for record in load_history_records(user_id="alice", session_id="chat")
+                if record["type"] == "final_result"]
+    assert answer["text"] == "Verified.[^cite_1_used]"
+    assert [(source["id"], source["content"]) for source in answer["extra"]["citations"]] == [
+        ("cite_1_used", "Original paragraph")
+    ]
+
+
+def test_vm_citation_only_links_the_original_when_the_staged_excerpt_matches(tmp_path):
+    from src.agent.sandbox.files import attachment_path
+    from src.agent.vm.client import _link_staged_citations
+
+    path = attachment_path("uploaded", "notes.txt")
+    staged = tmp_path / path
+    staged.parent.mkdir(parents=True)
+    staged.write_text("First line\nExact original.\n", encoding="utf-8")
+    files = SimpleNamespace(source=tmp_path, attachment_sources={
+        path: {"doc_id": "uploaded", "filename": "notes.txt"},
+    })
+    def source(path, text):
+        return {"id": "file_1", "type": "document", "source_highlight": text,
+                "metadata": {"source_path": path, "start_line": 2}}
+
+    linked, edited, unrelated = _link_staged_citations([
+        source("/home/agent/workspace/" + path, "Exact original."),
+        source(path, "Changed in workspace."),
+        source("another/" + path, "Exact original."),
+    ], files, "alice")
+    assert linked["metadata"]["doc_id"] == "uploaded"
+    assert linked["metadata"]["source_excerpt_verified"]
+    assert "doc_id=uploaded" in linked["metadata"]["render_url"]
+    assert "doc_id" not in edited["metadata"] and "doc_id" not in unrelated["metadata"]
+
+
 def test_mtls_manager_and_lease_confirmation(tmp_path, monkeypatch, server):
     """Authenticate a real TLS 1.3 loopback connection with disposable test identities."""
     import datetime
@@ -392,12 +464,104 @@ def test_vm_kb_403_preserves_agent_final_answer(acceptance_node, runtime, tmp_pa
     assert model.calls >= 3 and not app.run_error
 
 
+@pytest.mark.parametrize("acceptance_node", ["local"], indirect=True)
+def test_guest_repairs_markup_and_executes_python_before_reply(acceptance_node, runtime, monkeypatch):
+    from src.agent.providers import llm
+    from src.common import g_config
+    from test.test_openai_dsml import completion
+
+    calls = []
+    opening = '<attempt_timeout>60</attempt_timeout>\n<invoke name="python">\n'
+    valid = opening + '<parameter name="code">print("fixture tool executed")</parameter>\n</invoke>'
+
+    class Model:
+        def chat_completion(self, stream, messages, tools=None, **kwargs):
+            if not stream:
+                return ProviderResponse.from_payload({"choices": [{"message": {"content": '{"skills":[]}'}}]})
+            calls.append(messages)
+            assert any(tool["function"]["name"] == "python" for tool in tools)
+            if len(calls) == 1:
+                return completion(list(opening + '<parameter name="code">incomplete'), stream=True, tools=tools)
+            if len(calls) == 2:
+                assert "complete arguments through tool_calls" in messages[0]["content"]
+                return completion(list(valid), stream=True, tools=tools)
+            assert any(msg["role"] == "tool" and "fixture tool executed" in msg["content"] for msg in messages)
+            return completion(["Verified result."], stream=True, tools=tools)
+
+    monkeypatch.setitem(g_config, "llms", {"test": {}})
+    monkeypatch.setattr(llm, "get_llm_provider", lambda *args: Model())
+    app = RemoteApp(request(user="vm-check-a"), {"agent_class": "LoopAgent", "name": "analyst", "tools": ["python"]})
+    rows = [json.loads(raw)["chunk_message"] for raw in app.run()]
+    assert sum(row["data_type"] == "tool_call" for row in rows) == 1
+    assert sum(row["data_type"] == "tool_result" and "fixture tool executed" in row["content"] for row in rows) == 1
+    assert any(row["data_type"] == "text" and row["content"] == "Verified result." for row in rows)
+    assert "<invoke" not in str(rows) and len(calls) == 3 and not app.run_error
+
+
+@pytest.mark.parametrize("acceptance_node", ["local"], indirect=True)
+def test_guest_loop_steers_with_existing_tool_result(acceptance_node, runtime, monkeypatch):
+    from src.agent.agents_manager import AgentsManager
+    from src.agent.providers import llm
+    from src.common import g_config
+    from src.common.session_store import read_session_record
+
+    config = {"agent_class": "LoopAgent", "name": "analyst", "tools": ["write_file"]}
+    monkeypatch.setattr(AgentsManager, "load_agent_config", lambda self, name: config)
+    monkeypatch.setitem(g_config, "llms", {"test": {}})
+    offline = OfflineProvider()
+    waiting, release, continued = (threading.Event() for _ in range(3))
+    calls = []
+
+    class Model:
+        def chat_completion(self, stream, messages, **kwargs):
+            if not stream:
+                return ProviderResponse.from_payload({"choices": [{"message": {"content": "是"}}]})
+            calls.append(messages)
+            if len(calls) == 1:
+                return offline.chat_completion(stream=True)
+            if any(item["role"] == "user" and item["content"] == "use the saved report" for item in messages):
+                assert any(item["role"] == "tool" and "report.txt" in item["content"] for item in messages)
+                continued.set()
+                return iter([ProviderResponse.from_payload({"choices": [{
+                    "delta": {"content": "Updated answer from the saved report"}, "finish_reason": "stop",
+                }]})])
+
+            def stalled():
+                waiting.set()
+                assert release.wait(30)
+                yield ProviderResponse.from_payload({"choices": [{"delta": {"content": "stale answer"}}]})
+
+            return stalled()
+
+    monkeypatch.setattr(llm, "get_llm_provider", lambda *args: Model())
+    user = "vm-check-a"
+    run = runtime.start(request(user=user), "write-and-steer")
+    run_id = run["id"]
+    try:
+        assert waiting.wait(50)
+        runtime.add_followup(user, run_id, "followup", "use the saved report", "analyst")
+        assert continued.wait(12)
+        until(lambda: runtime.get(user, run_id)["status"] == "completed", timeout=15)
+    finally:
+        release.set()
+    until(lambda: runtime.get(user, run_id)["worker_done"])
+    rows = [event["chunk"]["chunk_message"] for event in runtime.store().events(user, run_id, 0) if event["type"] == "chunk"]
+    assert [row["content"] for row in rows if row["data_type"] == "followup_turn"] == ["use the saved report"]
+    assert sum(row["data_type"] == "tool_call" for row in rows) == 1
+    assert any(row["content"] == "Updated answer from the saved report" for row in rows)
+    assert not any(row["content"] == "stale answer" for row in rows)
+    record = read_session_record(user_id=user, session_id="chat")
+    assert [item["content"] for item in record["messages"] if item["role"] == "user"] == ["hello", "use the saved report"]
+
+
 @pytest.mark.parametrize("kind",["LoopAgent","LiveAgent","WorkflowAgent"])
-def test_remote_turn_to_worker_and_back(runtime, tmp_path, monkeypatch, kind):
+@pytest.mark.parametrize("voice", [False, True])
+def test_remote_turn_to_worker_and_back(runtime, tmp_path, monkeypatch, kind, voice):
     # Execute only the known write_file fixture in a fresh folder. Replace the
     # TLS and vsock transports with socket pairs; the wire, relay and agent are real.
     from src.agent.providers import llm
     from src.common import g_config
+    from src.common.session_store import read_session_record
     monkeypatch.setitem(g_config, "llms", {"test": {}})
     monkeypatch.setitem(g_config, "live_models", {"test": {}})
     monkeypatch.setenv("TASI_REQUIRE_VM","true")
@@ -411,11 +575,55 @@ def test_remote_turn_to_worker_and_back(runtime, tmp_path, monkeypatch, kind):
                      "args": {"path": "report.txt", "content": "result"}, "next": "answer"},
             "answer": {"type": "answer", "content": "Report ready"},
         }}
-    app = RemoteApp(request(), config)
+    req = request()
+    spoken = []
+    if voice:
+        from src.apps.base_app import AudioClientFactory
+        from src.audio.audio_message import AsrOutputMessage
+        from src.common.constants import EOS
+
+        pcm = b"\x12\x34" * 10000
+        received = []
+        req = req.model_copy(update={
+            "message": req.message.model_copy(update={"text": None, "audio": base64.b64encode(pcm).decode()}),
+            "response_type": "mixed",
+        })
+
+        def asr_client(asr_callback, asr_config_overrides):
+            assert asr_config_overrides["enable_server_vad"] is False
+
+            def commit(force):
+                assert force and received == [pcm]
+                asr_callback(AsrOutputMessage(text="partial", result_type="partial"))
+                asr_callback(AsrOutputMessage(text="voice query", result_type="final"))
+            return SimpleNamespace(start=lambda: None, recognize_stream=received.append,
+                                   commit_audio=commit, close=lambda: None)
+
+        def tts_client(tts_callback, tts_config_overrides):
+            def synthesize(items):
+                message, end = items
+                assert end == EOS
+                spoken.append(message.text)
+                tts_callback(pcm)
+                tts_callback(EOS)
+            return SimpleNamespace(start=lambda: None, synthesize=synthesize, close=lambda: None,
+                                   audio_format="pcm", sample_rate=16000)
+
+        monkeypatch.setattr(AudioClientFactory, "load_asr_client", asr_client)
+        monkeypatch.setattr(AudioClientFactory, "load_tts_client", tts_client)
+
+    app = RemoteApp(req, config)
     client, upstream = socket.socketpair()
     client.settimeout(35)
     monkeypatch.setattr(wire, "connect", lambda: client)
     node = SimulatedNode()
+    payloads = []
+
+    class RecordingServer(NodeServer):
+        async def run(self, first, *args, **kwargs):
+            payloads.append(first.copy())
+            await super().run(first, *args, **kwargs)
+
     cwd = tmp_path / "guest"
     cwd.mkdir()
     with worker_socket(cwd) as (relay, proc):
@@ -423,7 +631,7 @@ def test_remote_turn_to_worker_and_back(runtime, tmp_path, monkeypatch, kind):
             return await asyncio.open_connection(sock=relay, limit=wire.MAX_LINE)
 
         async def serve():
-            service = NodeServer(node, 2, {}, connect_guest)
+            service = RecordingServer(node, 2, {}, connect_guest)
             try:
                 await service.handle(*await asyncio.open_connection(sock=upstream, limit=wire.MAX_LINE))
             finally:
@@ -432,7 +640,8 @@ def test_remote_turn_to_worker_and_back(runtime, tmp_path, monkeypatch, kind):
         thread = threading.Thread(target=lambda: asyncio.run(serve()), daemon=True)
         thread.start()
         try:
-            rows = [json.loads(raw)["chunk_message"] for raw in app.run()]
+            responses = [json.loads(raw) for raw in app.run()]
+            rows = [response["chunk_message"] for response in responses]
             assert any(c["content"] == "Report ready" for c in rows)
             assert proc.wait(8) == 0
             if kind == "WorkflowAgent":
@@ -443,10 +652,113 @@ def test_remote_turn_to_worker_and_back(runtime, tmp_path, monkeypatch, kind):
             assert node.released and not node.disconnected
             assert (cwd / "report.txt").read_text() == "result"
             artifact = next(a for a in sandbox_service.artifacts("alice","chat") if a["relative_path"] == "report.txt")
-            assert artifact["download_url"] in rows[-1]["content"]
+            assert any(artifact["download_url"] in str(row["content"]) for row in rows if row["data_type"] == "text")
+            if voice:
+                assert responses[0]["agent_name"] == "asr" and rows[0]["content"] == "voice query"
+                assert rows[-1]["data_type"] == "audio" and base64.b64decode(rows[-1]["content"]) == pcm
+                assert len(spoken) == 1 and "Report ready" in spoken[0] and "write_file" not in spoken[0]
+                assert "audio" not in payloads[0]
+                assert payloads[0]["query"] == "voice query"
+                record = read_session_record(user_id="alice", session_id="chat")
+                assert [m["content"] for m in record["messages"] if m["role"] == "user"] == ["voice query"]
         finally:
             app.close()
             thread.join(2)
+
+
+def test_remote_invalid_voice_never_opens_sandbox(runtime, monkeypatch):
+    monkeypatch.setenv("TASI_VM_USERS", "alice")
+    monkeypatch.setattr(wire, "connect", lambda: pytest.fail("opened a sandbox for invalid audio"))
+    req = request()
+    req.message.text = None
+    req.message.audio = "invalid base64!"
+    app = RemoteApp(req, {"agent_class": "LoopAgent"})
+    with pytest.raises(RuntimeError, match="Invalid voice recording"):
+        list(app.run())
+    assert "重新录制" in json.loads(app.failure_message())["chunk_message"]["content"]
+
+
+def test_mixed_reply_keeps_text_when_speech_provider_fails(runtime, monkeypatch):
+    import io
+    from src.apps.base_app import AudioClientFactory
+
+    def failed_tts(**kwargs):
+        raise RuntimeError("provider diagnostic")
+
+    monkeypatch.setenv("TASI_VM_USERS", "alice")
+    monkeypatch.setattr(AudioClientFactory, "load_tts_client", failed_tts)
+    monkeypatch.setattr(wire, "connect", lambda: nullcontext(SimpleNamespace(
+        makefile=lambda mode: io.BytesIO(), sendall=lambda data: None,
+    )))
+    req = request()
+    req.response_type = "mixed"
+    app = RemoteApp(req, {"agent_class": "LoopAgent"})
+    monkeypatch.setattr(app, "_stream", lambda *args: iter([app._text("Report ready")]))
+
+    rows = [json.loads(raw)["chunk_message"] for raw in app.run()]
+    assert [(row["data_type"], row["content"]) for row in rows] == [
+        ("text", "Report ready"), ("event", "VOICE_REPLY_UNAVAILABLE"),
+    ]
+    assert not app.run_error
+
+
+@pytest.mark.parametrize("state", ["stale", "unavailable", "started", "selection_changed"])
+def test_docker_reprepares_only_the_active_archive_before_guest_execution(runtime, monkeypatch, state):
+    import io
+    from src.agent import vm
+    from src.agent.vm import client as vm_client, settings
+    from src.common.session_store import read_session_record
+
+    archive_id = "a" * 64
+    monkeypatch.setenv("TASI_VM_USERS", "alice")
+    monkeypatch.setattr(vm_client, "docker_execution", lambda: True)
+    monkeypatch.setattr(vm, "authorize", lambda user_id: None)
+    selections = iter([archive_id, "b" * 64 if state == "selection_changed" else archive_id])
+
+    def execution():
+        return SimpleNamespace(archive_id=next(selections),
+                               run_fields=lambda: {"type": "run_image", "archive_id": archive_id})
+
+    monkeypatch.setattr(settings, "execution", execution)
+    prepared = []
+    monkeypatch.setattr(wire, "prepare_stored_image", prepared.append)
+    sent = []
+    image_error = wire.encode({"type": "error", "code": "image"})
+    inputs = wire.encode({"type": "inputs"})
+    app = RemoteApp(request(), {"agent_class": "LoopAgent"})
+    success = inputs + b"".join(wire.encode(frame) for frame in (
+        {"type": "chunk", "value": app._text("Report ready").model_dump()},
+        {"type": "done"},
+        {"type": "released"},
+    ))
+    responses = iter({
+        "stale": [image_error, success],
+        "unavailable": [image_error, image_error],
+        "started": [inputs + image_error],
+        "selection_changed": [image_error],
+    }[state])
+
+    def connect():
+        response = next(responses)
+        return nullcontext(SimpleNamespace(makefile=lambda _: io.BytesIO(response), sendall=sent.append))
+
+    monkeypatch.setattr(wire, "connect", connect)
+    if state == "stale":
+        response, = list(app.run())
+        assert json.loads(response)["chunk_message"]["content"] == "Report ready"
+    else:
+        with pytest.raises(RuntimeError, match=r"Virtual machine run failed \(image\)"):
+            list(app.run())
+
+    requests = [frame for data in sent if (frame := wire.decode(data))["type"] == "run_image"]
+    if state in ("stale", "unavailable"):
+        assert prepared == [archive_id]
+        assert len(requests) == 2 and requests[0] == requests[1]
+    else:
+        assert not prepared
+        assert len(requests) == 1
+    record = read_session_record(user_id="alice", session_id="chat")
+    assert [message["content"] for message in record["messages"] if message["role"] == "user"] == ["hello"]
 
 
 @contextmanager

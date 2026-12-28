@@ -1,5 +1,6 @@
 from src.api.security import AuthorizedRoute
 from fastapi import APIRouter
+from src.api.sys_api.personalization_api import router as personalization_router
 from src.api.sys_api.user_api import logout_user_api, refresh_user_session_api, reset_user_password_api, session_user_api
 
 from src.api import (
@@ -14,6 +15,7 @@ from src.api import (
 
 
 router = APIRouter(route_class=AuthorizedRoute)
+router.include_router(personalization_router)
 
 router.post("/register")(register_user_api)
 router.post("/login")(login_user_api)

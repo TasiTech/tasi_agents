@@ -10,6 +10,14 @@ license: Proprietary. LICENSE.txt has complete terms
 
 A user may ask you to create, edit, or analyze the contents of a .pptx file. A .pptx file is essentially a ZIP archive containing XML files and other resources that you can read or edit. You have different tools and workflows available for different tasks.
 
+## TASI execution environment
+
+Use the bundled `python-pptx` for ordinary decks, native PowerPoint charts, and template edits. Use one Python script to generate the slides and save the deliverable under `outputs/`. Reopen the result with `Presentation(path)` to check the slide count and the expected charts before handing it to the user.
+
+- For native charts, use `CategoryChartData` from `pptx.chart.data` and `XL_CHART_TYPE` from `pptx.enum.chart`. Use `slide.shapes.add_chart(..., chart_data).chart` to access the chart object.
+- For text extraction when MarkItDown is unavailable, use `Presentation(path)` and read the slide shapes with text frames.
+- Use the HTML workflow below for HTML-specific layout only when Node.js, `pptxgenjs`, `playwright`, `sharp`, and Chromium are already available. Check those together once. If a dependency is missing, proceed with `python-pptx` for the parts it supports. Reserve package installation for tasks that truly require the missing capability, with a bounded timeout.
+
 ## Reading and analyzing content
 
 ### Text extraction
@@ -46,7 +54,7 @@ You need raw XML access for: comments, speaker notes, slide layouts, animations,
 
 ## Creating a new PowerPoint presentation **without a template**
 
-When creating a new PowerPoint presentation from scratch, use the **html2pptx** workflow to convert HTML slides to PowerPoint with accurate positioning.
+For the **html2pptx** workflow, convert HTML slides to PowerPoint with accurate positioning. The design principles in this section also apply to decks generated with `python-pptx`.
 
 ### Design Principles
 
@@ -472,13 +480,10 @@ pdftoppm -jpeg -r 150 -f 2 -l 5 template.pdf slide  # Converts only pages 2-5
 
 ## Dependencies
 
-Required dependencies (should already be installed):
+Optional dependencies for the corresponding workflows:
 
-- **markitdown**: `pip install "markitdown[pptx]"` (for text extraction from presentations)
-- **pptxgenjs**: `npm install -g pptxgenjs` (for creating presentations via html2pptx)
-- **playwright**: `npm install -g playwright` (for HTML rendering in html2pptx)
-- **react-icons**: `npm install -g react-icons react react-dom` (for icons)
-- **sharp**: `npm install -g sharp` (for SVG rasterization and image processing)
-- **LibreOffice**: `sudo apt-get install libreoffice` (for PDF conversion)
-- **Poppler**: `sudo apt-get install poppler-utils` (for pdftoppm to convert PDF to images)
-- **defusedxml**: `pip install defusedxml` (for secure XML parsing)
+- **MarkItDown** for text extraction
+- **pptxgenjs**, **Playwright with Chromium**, and **sharp** for HTML slide conversion
+- **React Icons** for the optional HTML icon workflow
+- **LibreOffice** for PDF conversion and **Poppler** for PDF rasterization
+- **defusedxml** for the bundled OOXML scripts

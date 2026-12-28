@@ -35,6 +35,7 @@ class TurnStream:
         self._source = None
         self._selector = None
         self._complete = False
+        self._auxiliary = False
 
     def close(self):
         if self._selector is not None:
@@ -48,6 +49,8 @@ class TurnStream:
         self._source, sink = socket.socketpair()
         self._complete = False
         try:
+            args = frame.get("arguments")
+            self._auxiliary = frame.get("stream") is False and isinstance(args, dict) and args.get("auxiliary") is True
             self._selector = selectors.DefaultSelector()
             self._selector.register(self.channel, selectors.EVENT_READ)
             self._selector.register(self._source, selectors.EVENT_READ)
@@ -84,9 +87,10 @@ class TurnStream:
                 self.channel.sendall(block)
             else:
                 self.close()
-                if not self._complete:
+                if not self._complete and not self._auxiliary:
                     raise ModelRequestFailed()
-                self.channel.sendall(wire.encode({"type": "end"}))
+                end = {"type": "end"} if self._complete else {"type": "end", "error": True}
+                self.channel.sendall(wire.encode(end))
 
     def __iter__(self):
         # read1 consumes only what is available. A buffered readline can hide

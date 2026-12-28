@@ -1,17 +1,27 @@
 """Copy a closed set of installed Python distributions into an offline worker stage."""
+import argparse
 import shutil
 import sysconfig
 from importlib.metadata import distribution
 from pathlib import Path
 
-from packaging.requirements import Requirement
-from packaging.utils import canonicalize_name
-
 packages = """requests pydantic PyYAML jieba boto3 botocore cryptography defusedxml fastapi
               lxml markdown2 mcp numpy openpyxl pandas Pillow pypdf python-docx python-pptx
               redis regex reportlab tabulate packaging pip""".split()
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--requirements", action="store_true")
+parser.add_argument("--target", type=Path, default=Path("/worker-deps"))
+args = parser.parse_args()
+if args.requirements:
+    print("\n".join(packages))
+    raise SystemExit(0)
+
+from packaging.requirements import Requirement
+from packaging.utils import canonicalize_name
+
 root = Path(sysconfig.get_path("purelib")).resolve()
-target = Path("/worker-deps")
+target = args.target
 seen = set()
 while packages:
     name = canonicalize_name(packages.pop())

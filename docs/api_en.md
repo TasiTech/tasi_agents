@@ -2944,3 +2944,122 @@ Response example:
   }
 }
 ```
+
+## Additional API routes
+
+### Chat execution and audit
+
+- `GET /chat/approvals`
+- `GET /chat/runs`
+- `POST /chat/runs`
+- `GET /chat/runs/{run_id}`
+- `GET /chat/runs/{run_id}/events`
+- `POST /chat/runs/{run_id}/messages`
+- `POST /chat/runs/{run_id}/cancel`
+- `POST /chat/run_requests/{request_id}/cancel`
+- `POST /chat/approvals/{approval_id}/decision`
+- `DELETE /chat/tool_grants`
+- `GET /chat/runtime_settings`
+- `PUT /chat/runtime_settings`
+- `PATCH /chat/runtime_settings/concurrency`
+- `GET /chat/task_monitor`
+- `GET /chat/task_monitor/tool_stats`
+- `GET /chat/task_monitor/{task_id}/audit`
+- `POST /chat/task_monitor/{task_id}/cancel`
+- `GET /chat/task_nodes`
+- `GET /chat/usage`
+- `GET /chat/usage/rankings`
+- `PUT /chat/usage/quota`
+
+### Chat publication
+
+- `POST /chat/publication`
+- `DELETE /chat/publication`
+- `POST /chat/embed`
+
+### Agent revisions and MCP
+
+- `POST /agent/generate_workflow`
+- `GET /agent/prompts`
+- `GET /agent/revisions/{kind}/{name}`
+- `GET /agent/revisions/{kind}/{name}/{version}`
+- `POST /agent/revisions/{kind}/{name}`
+- `POST /agent/revisions/{kind}/{name}/publish`
+- `POST /agent/revisions/agent/{name}/rollback`
+- `GET /agent/oauth`
+- `GET /agent/oauth/callback`
+- `POST /agent/oauth/callback`
+- `POST /agent/oauth/{name}/discover`
+- `POST /agent/oauth/{name}/start`
+- `DELETE /agent/oauth/{name}`
+
+### Conversation history and projects
+
+- `GET /history/session_summaries`
+- `GET /history/branch_points`
+- `POST /history/branch`
+- `GET /history/projects`
+- `POST /history/projects`
+- `PUT /history/projects/{project_id}`
+- `DELETE /history/projects/{project_id}`
+- `POST /history/project_session`
+- `GET /history/session_project`
+- `PUT /history/session_project`
+
+### Login sessions and personalization
+
+- `GET /user/session`
+- `POST /user/session/refresh`
+- `POST /user/logout`
+- `GET /user/personalization`
+- `PUT /user/personalization`
+- `DELETE /user/personalization`
+- `DELETE /user/personalization/learned`
+- `DELETE /user/personalization/suggestions`
+
+### Teams
+
+- `GET /teams`
+- `POST /teams`
+- `GET /teams/{team}`
+- `PUT /teams/{team}/members/{account}`
+- `DELETE /teams/{team}/members/{account}`
+- `POST /teams/{team}/shares`
+- `DELETE /teams/{team}/shares/{item}`
+- `POST /teams/{team}/shares/{item}/copy`
+
+### Knowledge base tuning
+
+- `GET /kb/knowledge_tuning/baseline`
+- `POST /kb/knowledge_tuning/baseline`
+- `POST /kb/knowledge_tuning/compare`
+
+### Execution sandbox
+
+- `GET /sandbox/status`
+- `PUT /sandbox/settings`
+- `POST /sandbox/probe`
+- `GET /sandbox/instances`
+- `POST /sandbox/instances`
+- `POST /sandbox/instances/{container_id}/{action}`
+- `POST /sandbox/instances/{container_id}/save-image`
+- `GET /sandbox/images`
+- `POST /sandbox/images/upload`
+- `POST /sandbox/images/delete`
+- `GET /sandbox/images/{image_id}/export`
+- `PUT /sandbox/vm/execution`
+- `PUT /sandbox/vm/settings`
+- `DELETE /sandbox/vm/settings`
+- `POST /sandbox/vm/test`
+- `GET /sandbox/vms`
+- `POST /sandbox/vms/stop`
+- `POST /sandbox/vms/cancel`
+- `POST /sandbox/vms/save-image`
+- `GET /sandbox/vm/images`
+- `POST /sandbox/vm/images/upload`
+- `POST /sandbox/vm/images/delete`
+- `GET /sandbox/vm/images/{archive_id}/export`
+
+### Sandbox artifacts
+
+- `GET /file/sandbox_artifacts`

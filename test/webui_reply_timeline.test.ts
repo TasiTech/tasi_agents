@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { AppResponseMessage, HistoryRecord } from "../src/webui/src/types";
-import { shouldUseAssistantFallback, toUiMessages } from "../src/webui/src/pages/ChatPage";
-import { appendReplyChunk, emptyReply, replyParts, type UiToolEvent } from "../src/webui/src/utils/replyTimeline";
+import { mergeRecoveredTurns, recoveredHistoryIndex, shouldUseAssistantFallback, toUiMessages } from "../src/webui/src/pages/ChatPage";
+import { appendRecoveredChunk, appendReplyChunk, emptyReply, replyParts, toolTraceElapsedSeconds, type RecoveredTurn, type UiToolEvent } from "../src/webui/src/utils/replyTimeline";
 
 const chunk = (data_type: string, content: string, agent_name = "loop"): AppResponseMessage => ({
   user_id: "user", session_id: "session", agent_name,
@@ -26,7 +26,65 @@ const stream = [
 const reply = stream.reduce(appendReplyChunk, emptyReply);
 const expected = ["one two", " 先看🔎\n", "lookup", "Found", "**OK**", "check", "done"];
 
+describe("resuming a chat after reload", () => {
+  it("keeps older turns and displays the saved and replayed output only once", () => {
+    const saved = [
+      { ...user, time: "2026-12-27T19:00:00" }, { ...final("Earlier answer"), time: "2026-12-27T19:00:01" },
+      { ...user, time: "2026-12-27T20:00:00.123999" },
+      { ...event("reasoning_content", "one two", 0), time: "2026-12-27T20:00:01" },
+      { ...event("tool_call", "Executing tool: lookup", 5), time: "2026-12-27T20:00:02" },
+    ];
+    const index = recoveredHistoryIndex(saved, "2026-12-27T20:00:00.123456", 0);
+    expect(index).toBe(2);
+    const restored = toUiMessages(saved.slice(index));
+    const run = { id: "run-test", created: 0 };
+    const catchingUp = mergeRecoveredTurns(restored, { ...run, turns: [{ reply: stream.slice(0, 2).reduce(appendReplyChunk, emptyReply) }] });
+    expect(catchingUp).toEqual(restored);
+    const messages = [...toUiMessages(saved.slice(0, index)), ...mergeRecoveredTurns(restored, { ...run, turns: [{ reply }] })];
+    expect(messages.map(message => sequence(message.content, message.toolEvents))).toEqual([["Start"], ["Earlier answer"], ["Start"], expected]);
+  });
+
+  it("resumes follow-ups in order when the saved history hasn't loaded them yet", () => {
+    const turns = [
+      ...stream, chunk("followup_turn", "Follow-up"), chunk("text", "More information"),
+      chunk("citations", JSON.stringify([{ id: "source-a", title: "Reference" }])),
+    ].reduce<RecoveredTurn[]>(appendRecoveredChunk, [{ reply: emptyReply }]);
+    const run = { id: "run-test", created: 0, turns };
+    const history = toUiMessages([user, final(reply.content, reply.events)]);
+    const merged = mergeRecoveredTurns(history, run);
+    expect(merged.map(message => sequence(message.content, message.toolEvents))).toEqual([["Start"], expected, ["Follow-up"], ["More information"]]);
+    expect(merged[3].extra?.citations).toEqual([expect.objectContaining({ id: "source-a" })]);
+    const loaded = mergeRecoveredTurns([...history, ...toUiMessages([{ ...user, text: "Follow-up" }])], run);
+    expect(loaded.map(message => message.content)).toEqual(merged.map(message => message.content));
+  });
+});
+
 describe("ordered replies", () => {
+  it("groups adjacent process items across blank lines and keeps reply text outside the collapsed group", () => {
+    const frames = [
+      { ...event("reasoning_content", "Draft activity", 0), time: "2026-12-27T10:00:00Z" },
+      { ...event("tool_call", "Executing tool: lookup", 1), time: "2026-12-27T10:00:04Z" },
+      { ...event("tool_result", "Tool result:\nFound", 1), time: "2026-12-27T10:12:44Z" },
+      final("\nVisible reply"),
+    ];
+    const message = toUiMessages(frames)[0];
+    const parts = replyParts(message.content, message.toolEvents);
+    expect(parts).toEqual([{ events: message.toolEvents }, { text: "Visible reply" }]);
+    expect(toolTraceElapsedSeconds(message.toolEvents!)).toBe(12 * 60 + 44);
+  });
+
+  it("keeps the full duration of merged streaming activity and never invents timestamps for old history", () => {
+    const first = chunk("reasoning_content", "A");
+    const second = chunk("reasoning_content", "B");
+    first.chunk_message.time = "2026-12-27T10:00:00Z";
+    second.chunk_message.time = "2026-12-27T10:00:05Z";
+    const { events } = [first, second].reduce(appendReplyChunk, emptyReply);
+    expect(events).toHaveLength(1);
+    expect(toolTraceElapsedSeconds(events)).toBe(5);
+    const older = toUiMessages([event("reasoning_content", "Older"), event("tool_call", "Executing tool: lookup"), final("Done")]);
+    expect(toolTraceElapsedSeconds(older[0].toolEvents!)).toBe(0);
+  });
+
   it("keeps long thought, tool argument and output tails for both streaming and history", () => {
     const long = "测试行\n".repeat(400) + "x".repeat(2000);
     const events = [

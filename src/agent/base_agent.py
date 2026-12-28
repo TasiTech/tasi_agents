@@ -18,6 +18,7 @@ from src.common.messages import ChunkMessage
 from src.common import logger, g_config
 from src.common.constants import EmotionType
 from src.agent.tools.workspace_paths import get_user_workspace_subdir, normalize_user_id
+from src.common.citations import citations_from_session_context
 from src.common.session_documents import (
     collect_session_image_content_parts,
     normalize_image_content_part,
@@ -322,6 +323,7 @@ class BaseAgent(ABC):
         messages: List[Dict[str, Any]],
         stream: bool = True,
         response_format: Optional[Dict[str, Any]] = None,
+        steering: bool = False,
         **kwargs: Any,
     ) -> Any:
         logger.debug(f"Calling LLM provider for model: {self.model_name}, stream: {stream}")
@@ -329,11 +331,12 @@ class BaseAgent(ABC):
         if "temperature" not in kwargs and temperature is not None:
             kwargs["temperature"] = temperature
 
-        from src.agent.runtime.usage import metered_completion
-        response = metered_completion(
+        from src.agent.runtime.steering import completion
+        response = completion(
             self,
             messages=messages,
             stream=stream,
+            steering=steering,
             response_format=response_format,
             timeout=self._llm_timeout_arg(),
             **kwargs,
@@ -430,6 +433,8 @@ class BaseAgent(ABC):
             history=history,
             max_images=max(0, self.max_conversation_images - len(image_parts)),
             max_image_bytes=self.max_conversation_image_bytes,
+            citation_ids={source["metadata"]["doc_id"]: source["id"]
+                          for source in citations_from_session_context(history) if source["type"] == "image_attachment"},
         )
         if session_parts:
             image_parts.append(
@@ -589,7 +594,7 @@ class BaseAgent(ABC):
             {"role": "user", "content": prompt},
         ]
         try:
-            response = self._call_llm(messages, stream=False, reasoning_enabled=False)
+            response = self._call_llm(messages, stream=False, reasoning_enabled=False, auxiliary=True)
             content = ""
             if hasattr(response, "choices") and response.choices:
                 message = getattr(response.choices[0], "message", None)
@@ -703,6 +708,8 @@ class BaseAgent(ABC):
         return {"emit": True, "content": content, "emotion": emotion_value, "pending_text": pending_text}
 
     def generate(self, query: str, history: Optional[List[Dict[str, Any]]] = None):
+        from src.agent.runtime.steering import SteeringUpdate
+
         system_instruction = self._get_context(query, use_emotion=self.use_emotion, language=self.language)
         self._persist_session_system_prompt(system_instruction)
         messages = self._build_messages(query, system_instruction, history=history)
@@ -723,9 +730,19 @@ class BaseAgent(ABC):
         try:
             response = self._call_llm(
                 messages,
+                steering=True,
                 **self._reasoning_llm_kwargs(default=False),
             )
             for chunk in response:
+                if isinstance(chunk, SteeringUpdate):
+                    if full_response_content:
+                        self._persist_session_assistant_message(full_response_content, reasoning_content=full_reasoning_content)
+                    full_response_content = full_reasoning_content = pending_emotion_text = ""
+                    emotion_value = None
+                    think_filter = ThinkStreamFilter()
+                    query = chunk.messages[-1]["text"]
+                    yield from chunk.chunks(self.name)
+                    continue
                 chunk_usage = getattr(chunk, "usage", None)
                 if chunk_usage:
                     self._persist_session_usage(chunk_usage)

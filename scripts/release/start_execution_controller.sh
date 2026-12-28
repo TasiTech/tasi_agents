@@ -60,6 +60,24 @@ case "${3:-}" in
     "") ;;
     *) exit 2 ;;
 esac
+volumes=("$link" "$ledger")
+link_mount="type=volume,src=$link,dst=/run/tasi-execution"
+dev_args=()
+dev_socket_dir="${TASI_DEV_EXECUTION_SOCKET_DIR:-}"
+if [[ -n "$dev_socket_dir" ]]; then
+    if [[ "${3:-}" != --scoped || "$dev_socket_dir" != /* || "$dev_socket_dir" == *,* ||
+          ! -d "$dev_socket_dir" || "$(realpath -- "$dev_socket_dir")" != "$dev_socket_dir" ||
+          "$(stat -c '%u:%a' -- "$dev_socket_dir")" != "$EUID:700" ]]; then
+        echo "The development controller requires --scoped and a private socket directory owned by the API user." >&2
+        exit 2
+    fi
+    volumes=("$ledger")
+    link_mount="type=bind,src=$dev_socket_dir,dst=/run/tasi-execution"
+    restart=no
+    dev_args=(--cap-add CHOWN --cap-add DAC_OVERRIDE
+              --label "io.tasi.dev-socket=$dev_socket_dir" --label "io.tasi.dev-runtime=$mode"
+              --env "TASI_DEV_EXECUTION_SOCKET_UID=$EUID")
+fi
 test -S /var/run/docker.sock
 test -x /usr/bin/docker
 worker_id=$(docker image inspect -f '{{.Id}}' "tasi-agents/execution-worker:$version")
@@ -78,7 +96,7 @@ for image in "$controller_id" "$worker_id"; do
     fi
 done
 test "$(docker image inspect -f '{{index .Config.Labels "io.tasi.session-worker"}}' "$worker_id")" = 1
-for volume in "$link" "$ledger"; do
+for volume in "${volumes[@]}"; do
     if ! docker volume inspect "$volume" >/dev/null 2>&1; then
         docker volume create --label "io.tasi.execution=$deployment" "$volume" >/dev/null
     fi
@@ -88,6 +106,10 @@ for volume in "$link" "$ledger"; do
     fi
 done
 if docker container inspect "$controller" >/dev/null 2>&1; then
+    if [[ -n "$dev_socket_dir" ]]; then
+        test "$(docker inspect -f '{{index .Config.Labels "io.tasi.dev-socket"}}' "$controller")" = "$dev_socket_dir"
+        test "$(docker inspect -f '{{index .Config.Labels "io.tasi.dev-runtime"}}' "$controller")" = "$mode"
+    fi
     test "$(docker inspect -f '{{.Image}}' "$controller")" = "$controller_id"
     test "$(docker inspect -f '{{index .Config.Labels "io.tasi.isolation"}}' "$controller")" = kata-v1
     test "$(docker inspect -f '{{index .Config.Labels "io.tasi.execution"}}' "$controller")" = "$deployment"
@@ -110,10 +132,10 @@ else
         --label "io.tasi.execution=$deployment" --label "io.tasi.worker-image=$worker_id" \
         --label "io.tasi.network-policy=$network_policy" \
         --env "TASI_WORKER_IMAGE=$worker_id" --env "TASI_DEPLOYMENT_ID=$deployment" \
-        "${online[@]}" "${runtime_env[@]}" \
+        "${online[@]}" "${runtime_env[@]}" "${dev_args[@]}" \
         --mount type=bind,src=/usr/bin/docker,dst=/usr/bin/docker,readonly \
         --mount type=bind,src=/var/run/docker.sock,dst=/var/run/docker.sock \
-        --mount "type=volume,src=$link,dst=/run/tasi-execution" \
+        --mount "$link_mount" \
         --mount "type=volume,src=$ledger,dst=/var/lib/tasi-execution" "$controller_id" >/dev/null
 fi
 # An old socket can remain on the controller volume after a restart.

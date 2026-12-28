@@ -26,7 +26,7 @@ def _source_name(suffix: str) -> str:
 
 
 def render_in_sandbox(user_id: str, suffix: str, source: bytes) -> bytes:
-    from . import authorize, settings
+    from . import authorize, docker_execution, settings
 
     name = _source_name(suffix)
     if not 0 < len(source) <= MAX_INPUT:
@@ -35,7 +35,15 @@ def render_in_sandbox(user_id: str, suffix: str, source: bytes) -> bytes:
     if not _ADMISSION.acquire(blocking=False):
         raise RuntimeError("Office preview is busy")
     try:
-        return _request_preview(user_id, name, suffix, source, settings.execution().run_fields())
+        execution = settings.execution()
+        # Office rendering needs the bundled fonts and LibreOffice libraries.
+        # Session images and their network policy belong to interactive work.
+        if docker_execution():
+            execution = execution.model_copy(update={
+                "runtime": "docker", "archive_id": None,
+                "docker": {"user": "agent", "network": False, "gpu_count": 0},
+            })
+        return _request_preview(user_id, name, suffix, source, execution.run_fields())
     finally:
         _ADMISSION.release()
 

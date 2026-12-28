@@ -1,7 +1,11 @@
+from unittest.mock import Mock
+
 import pytest
+from fastapi import HTTPException
 
 from src.agent.agents_manager import AgentsManager
 from src.agent.catalog import Catalog
+from src.api.sys_api import catalog_api
 from test.test_agent_runtime import runtime
 from test.test_api_security import server, login
 from test.test_catalog import config
@@ -14,6 +18,8 @@ def test_agent_drafts_are_private_and_publish_is_guarded(server, runtime):
     manager.save_agent({**config(), "api_key": "private-current-key", "args": {"deferred_tools": False, "access_token": "private-nested-key"}}, "demo")
     path = "/agent/revisions/agent/demo"
     assert client.get(path, headers=alice).json()["production"] == 1
+    invalid = client.post("/agent/revisions/agent/incomplete", headers=alice, json={"payload": {"instruction": "draft"}})
+    assert invalid.status_code == 400
     response = client.post(path, headers=alice, json={"payload": {"instruction": "draft", "args": {}, "args_configured": True}})
     assert response.status_code == 200, response.text
     version = response.json()["version"]
@@ -30,6 +36,7 @@ def test_agent_drafts_are_private_and_publish_is_guarded(server, runtime):
     assert response.status_code == 200, response.text
     assert manager.load_agent_config("demo")["instruction"] == "draft"
     assert manager.load_agent_config("demo")["api_key"] == "private-current-key"
+    assert client.post(f"{path}/rollback", headers=alice, json={"version": version, "expected_production": version}).status_code == 400
     assert client.post(f"{path}/rollback", headers=alice, json={"version": 1, "expected_production": version}).status_code == 200
     assert manager.load_agent_config("demo")["instruction"] == "one"
     assert client.get(path, headers=alice).json()["production"] == 1
@@ -60,7 +67,19 @@ def test_prompt_library_owner_linking_and_new_agent_publish(server, runtime):
     assert agent["instruction"] == "Report for {{user_id}}" and agent["render_prompt_template"] is True
     assert "prompt_ref" not in agent
     assert client.get("/agent/revisions/other/example", headers=alice).status_code == 400
+    assert client.post("/agent/revisions/other/example", headers=alice, json={"payload": {}}).status_code == 400
+    assert client.post("/agent/revisions/other/example/publish", headers=alice, json={"version": 1}).status_code == 400
     assert client.post("/agent/revisions/agent/bad:name", headers=alice, json={"payload": config()}).status_code == 400
+
+
+def test_catalog_requires_identity_and_handles_storage_permission_denial(server, runtime, monkeypatch):
+    client, _, _, _ = server
+    with pytest.raises(HTTPException) as denied:
+        catalog_api.owner()
+    assert denied.value.status_code == 401
+    monkeypatch.setattr(Catalog, "get", Mock(side_effect=PermissionError("Revision access denied")))
+    response = client.get("/agent/revisions/agent/demo/1", headers=login(client))
+    assert response.status_code == 403 and response.json()["detail"] == "Revision access denied"
 
 
 @pytest.mark.parametrize("user", ["alice", "admin"])

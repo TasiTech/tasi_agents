@@ -1,6 +1,7 @@
 # Build from a filtered source tree with the offline execution-deps image.
 ARG DEPS_IMAGE
-FROM python:3.12-slim-bookworm AS staging
+ARG EXECUTION_PYTHON_IMAGE=python:3.12-slim-bookworm
+FROM ${EXECUTION_PYTHON_IMAGE} AS staging
 WORKDIR /opt/tasi
 COPY src/__init__.py src/
 COPY src/agent/ src/agent/
@@ -11,7 +12,7 @@ COPY src/api/__init__.py src/api/base_api.py src/api/
 RUN python -c "from pathlib import Path; [p.unlink() for p in Path('src/agent/vm').glob('*.py') if p.stem not in {'__init__','bridge','worker','wire','transfer','routing','packages','office_preview','office_render','tool_catalog','workspace_tools','web_tools','mcp_demo','mcp_demo_server','mcp_runtime'}]"
 
 FROM ${DEPS_IMAGE}
-LABEL io.tasi.session-worker=1 io.tasi.isolation=kata-v1 io.tasi.ssh-proxy=1 io.tasi.runc=1 io.tasi.runc-root=1 io.tasi.private-endpoints=1
+LABEL io.tasi.session-worker=1 io.tasi.isolation=kata-v1 io.tasi.ssh-proxy=1 io.tasi.runc=1 io.tasi.runc-root=2 io.tasi.private-endpoints=1
 ENV PYTHONPATH=/opt/tasi RUNTIME_ROOT=/opt/tasi PYTHONDONTWRITEBYTECODE=1 PIP_NO_INDEX=1
 WORKDIR /workspace
 WORKDIR /opt/tasi

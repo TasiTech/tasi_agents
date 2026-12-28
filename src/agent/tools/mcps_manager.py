@@ -9,7 +9,35 @@ from typing import Dict, List, Optional, Any
 
 from src.agent.tools.mcp_tool import McpClient, McpTool
 from src.common.log import logger
-from src.agent.tools.workspace_paths import get_builtin_resource_path, get_user_workspace_subdir, normalize_user_id, sync_user_resource_dir
+from src.agent.tools.workspace_paths import (
+    get_builtin_resource_path, get_user_workspace_subdir, get_workspace_base_path, normalize_user_id, sync_user_resource_dir,
+)
+
+
+def read_account_mcp_config(user_id: str) -> Dict[str, Any]:
+    """Read the saved configuration without starting MCP clients or loading tools."""
+    from src.agent.sandbox.files import open_file
+
+    root = get_workspace_base_path()
+    if root is not None:
+        try:
+            with open_file(root, f"{normalize_user_id(user_id)}/mcps/mcp_config.json") as stream:
+                config = json.load(stream)
+        except FileNotFoundError:
+            pass
+        else:
+            if not isinstance(config, dict):
+                raise ValueError("Invalid MCP configuration")
+            return config
+    try:
+        with get_builtin_resource_path("mcps", "mcp_config.json").open(encoding="utf-8") as stream:
+            config = json.load(stream)
+    except FileNotFoundError:
+        return {}
+    if not isinstance(config, dict):
+        raise ValueError("Invalid MCP configuration")
+    return config
+
 
 class McpManager:
 

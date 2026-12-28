@@ -3,8 +3,6 @@ from __future__ import annotations
 import asyncio
 import copy
 import logging
-import uuid
-from pathlib import Path
 
 import pytest
 import yaml
@@ -86,6 +84,50 @@ APP_ENV_OVERRIDES = {
     "PADDLEOCR_CACHE_HOME",
     *CONFIG_ENV_OVERRIDES.keys(),
 }
+
+
+def test_startup_settings_are_editable_without_returning_credentials(monkeypatch, tmp_path):
+    from src.common import startup_settings
+
+    path = startup_settings.profile_path(tmp_path)
+    monkeypatch.setattr(startup_settings, "profile_path", lambda: path)
+    monkeypatch.setenv("WEBUI_PORT", "8501")
+    monkeypatch.setenv("DEFAULT_ADMIN_PASSWORD", "bootstrap-fixture-secret")
+    config = {"embedding": {"params": {"timeout": 12, "headers": {"X-Secret": "header-fixture-secret"}}}}
+    monkeypatch.setattr(settings_module, "read_local_config", lambda: copy.deepcopy(config))
+    monkeypatch.setattr(settings_module, "read_user_settings", lambda user_id: {})
+    monkeypatch.setattr(settings_module, "current_user", lambda: {"role": "admin", "user_id": "admin"})
+    response = asyncio.run(get_settings_api("admin"))
+    assert response.settings["startup"]["WEBUI_PORT"] == "8501"
+    assert response.settings["startup"]["DEFAULT_ADMIN_PASSWORD_configured"] is True
+    assert response.settings["embedding"] == {"params": {"timeout": 12}, "extra_params_configured": True}
+    assert "fixture-secret" not in response.model_dump_json()
+    monkeypatch.setattr(settings_module, "sync_user_resources", lambda *args: None)
+    response = asyncio.run(update_settings_api(UpdateSettingsRequest(user_id="admin", settings={"startup": {
+        "WEBUI_PORT": 8801, "DEFAULT_ADMIN_PASSWORD": "replacement-fixture-secret",
+    }})))
+    assert response.settings["startup"]["WEBUI_PORT"] == 8801
+    assert startup_settings.read_profile()["DEFAULT_ADMIN_PASSWORD"] == "replacement-fixture-secret"
+    assert "replacement-fixture-secret" not in response.model_dump_json()
+    monkeypatch.setattr(settings_module, "current_user", lambda: {"role": "user", "user_id": "alice"})
+    assert "startup" not in asyncio.run(get_settings_api("alice")).settings
+
+
+def test_startup_database_uses_saved_connection_before_database_initialization(monkeypatch, settings_db, tmp_path):
+    from src.common import startup_settings
+
+    path = startup_settings.profile_path(tmp_path)
+    database = {"type": "redis", "redis": {"host": "redis.internal", "db": 2, "max_connections": 36}}
+    startup_settings.save_profile({"API_PORT": 12001, "database": database}, path)
+    with pytest.raises(ValueError):
+        startup_settings.save_profile({"API_PORT": 70000}, path)
+    profile = startup_settings.read_profile(path)
+    assert profile["API_PORT"] == 12001
+    monkeypatch.setattr(config_module, "_boot_profile", profile)
+    monkeypatch.setenv("DATABASE_URL", "sqlite.db")
+    assert config_module.load_local_config(include_database=False)["database"] == profile["database"]
+    settings_db.values[RUNTIME_CONFIG_DB_KEY] = {"database": {"type": "sqlite"}}
+    assert config_module.read_local_config()["database"] == profile["database"]
 
 
 class FakeDatabaseClient:
@@ -177,8 +219,8 @@ def test_compact_config_preserves_workspace_settings_sections() -> None:
     assert compacted["knowledge_base"]["db"]["url"] == "http://127.0.0.1:9200"
 
 
-def test_settings_api_reads_files_and_writes_database_config(monkeypatch, settings_db) -> None:
-    root = _make_local_tmp_dir("settings_api")
+def test_settings_api_reads_files_and_writes_database_config(monkeypatch, settings_db, tmp_path) -> None:
+    root = tmp_path
     base_config_path = root / "config" / "config.yaml"
     workspace_dir = root / "workspace"
     workspace_config_path = workspace_dir / "config.yaml"
@@ -342,8 +384,8 @@ def test_settings_api_reads_files_and_writes_database_config(monkeypatch, settin
         g_config.update(original_global_config)
 
 
-def test_settings_update_applies_log_level_to_runtime_logger(monkeypatch, settings_db) -> None:
-    root = _make_local_tmp_dir("settings_log_level")
+def test_settings_update_applies_log_level_to_runtime_logger(monkeypatch, settings_db, tmp_path) -> None:
+    root = tmp_path
     base_config_path = root / "config" / "config.yaml"
     workspace_dir = root / "workspace"
     original_global_config = copy.deepcopy(g_config)
@@ -398,8 +440,8 @@ def test_settings_update_applies_log_level_to_runtime_logger(monkeypatch, settin
         g_config.update(original_global_config)
 
 
-def test_settings_api_applies_live_model_env_after_runtime_config(monkeypatch, settings_db) -> None:
-    root = _make_local_tmp_dir("settings_live_env_after_runtime")
+def test_saved_live_model_selection_overrides_environment_defaults(monkeypatch, settings_db, tmp_path) -> None:
+    root = tmp_path
     base_config_path = root / "config" / "config.yaml"
     workspace_dir = root / "workspace"
     original_global_config = copy.deepcopy(g_config)
@@ -432,18 +474,11 @@ def test_settings_api_applies_live_model_env_after_runtime_config(monkeypatch, s
     try:
         get_resp = asyncio.run(get_settings_api())
 
-        assert get_resp.settings["default_live_model"] == "qwen3.6-flash"
-        assert get_resp.settings["live_models"]["qwen3.6-flash"] == {
-            "vendor": "qwen",
-            "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+        assert get_resp.settings["default_live_model"] == "deepseek-chat"
+        assert get_resp.settings["live_models"]["deepseek-chat"] == {
+            "vendor": "deepseek",
             "api_key_configured": True,
         }
     finally:
         g_config.clear()
         g_config.update(original_global_config)
-
-
-def _make_local_tmp_dir(prefix: str) -> Path:
-    target = (Path.cwd() / ".tmp" / f"{prefix}_{uuid.uuid4().hex[:8]}").resolve()
-    target.mkdir(parents=True, exist_ok=True)
-    return target

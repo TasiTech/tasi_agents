@@ -306,10 +306,13 @@ class AgentsManager:
         target_agent_name = str(agent_config.get("name") or agent_name).strip() or agent_name
         self._validate_agent_filename(agent_name)
         self._validate_agent_filename(target_agent_name)
+        if target_agent_name.casefold() == "auto":
+            raise ValueError("The agent name auto is reserved for automatic routing")
         if _record_versions:
             from src.agent.catalog import Catalog
             return Catalog().save_agent(self, agent_name, agent_config,
-                lambda value: self.save_agent(value, agent_name, _record_versions=False, _replace=True))
+                lambda value: self.save_agent(value, agent_name, _record_versions=False, _replace=True),
+                replace=_replace)
         config_file = self.user_agents_dir / f"{target_agent_name}.yaml"
         source_config_file = self.user_agents_dir / f"{agent_name}.yaml"
         existing_file = source_config_file if source_config_file.exists() else config_file

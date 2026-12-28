@@ -147,7 +147,7 @@ remove_unused_images() {
 }
 
 [[ -f package.env ]] || { echo "Run uninstall.sh from an extracted TASI Agents package." >&2; exit 1; }
-load_package_env
+load_package_env active
 
 if [[ "$cleanup_type" != containers ]]; then
   version="$(env_value APP_VERSION "")"
