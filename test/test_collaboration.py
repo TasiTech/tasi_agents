@@ -81,6 +81,7 @@ def test_team_resource_copy_search_and_revocation(server, runtime, monkeypatch, 
         searched.append(kwargs["kb_id"])
         return [
             {"content": "unmatched excerpt", "metadata": {"doc_name": "report"}},
+            "legacy result without structured metadata",
             {"content": "allowed excerpt", "metadata": {"doc_name": "report", "path": "/home/secret"}},
         ], 32
     def get_kb(owner):
@@ -90,8 +91,12 @@ def test_team_resource_copy_search_and_revocation(server, runtime, monkeypatch, 
     created = client.post("/teams", headers=alice, json={"name": "Analysts"})
     assert created.status_code == 200, created.text
     base = "/teams/" + created.json()["id"]
+    assert client.post("/teams", headers=alice, json={"name": " "}).status_code == 400
     assert client.get(base, headers=bob).status_code == 404
+    assert client.get("/teams", headers=bob).json() == {"teams": []}
     assert client.put(base + "/members/bob", headers=alice).status_code == 200
+    joined = client.get("/teams", headers=bob).json()["teams"]
+    assert [team["id"] for team in joined] == [created.json()["id"]]
     assert client.put(base + "/members/admin", headers=bob).status_code == 403
     shares = {}
     for kind, name in (("agent", "analyst"), ("prompt", "summary"), ("kb", "reports")):
@@ -113,8 +118,13 @@ def test_team_resource_copy_search_and_revocation(server, runtime, monkeypatch, 
     found = client.post("/kb/knowledge_retrieval", headers=bob, json=search_request)
     assert found.status_code == 200 and "allowed excerpt" in found.text and "/home/secret" not in found.text
     assert "unmatched excerpt" in found.text
+    assert len(found.json()["reference_list"]) == 2
     assert searched == ["reports"]
     assert client.post("/kb/knowledge_retrieval", headers=admin, json={**search_request, "user_id": "bob"}).status_code == 403
+    revoke = f"{base}/shares/{shares['kb']}"
+    assert client.delete(revoke, headers=bob).status_code == 403
+    assert client.delete(revoke, headers=alice).json() == {"ok": True}
+    assert len(client.get(base, headers=bob).json()["items"]) == 2
     assert client.delete(base + "/members/bob", headers=alice).status_code == 200
     assert client.post("/kb/knowledge_retrieval", headers=bob, json=search_request).status_code == 403
     assert client.post(f"{base}/shares/{shares['agent']}/copy", headers=bob).status_code == 404
@@ -169,6 +179,134 @@ def test_oauth_pkce_session_binding_refresh_and_local_disconnect(server, runtime
     assert client.delete("/agent/oauth/notes", headers=alice).json()["provider_revoked"]
     with pytest.raises(mcp_oauth.OAuthError):
         mcp_oauth.token_for("alice", "notes", identity)
+
+
+def test_saved_mcp_url_can_authorize_its_own_oauth_provider(server, runtime, monkeypatch):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    from cryptography.fernet import Fernet
+    from src.agent.tools import mcp_oauth
+    from src.agent.vm import mcp_catalog
+
+    client, _, _, _ = server
+    auth = login(client, "admin")
+    monkeypatch.setenv("TASI_VM_USERS", "*")
+    monkeypatch.setenv("TASI_DEV_OAUTH_PORT", "5173")
+    monkeypatch.delenv("TASI_MCP_OAUTH_REDIRECT_URI", raising=False)
+    monkeypatch.setenv("TASI_MCP_OAUTH_KEY", Fernet.generate_key().decode())
+    name = "test-mcp"
+    url = "https://tools.example.test/mcp"
+    issuer = "https://login.example.test"
+    metadata_url = "https://tools.example.test/metadata"
+    mcp_config = "/agent/update_mcp_configs"
+    oauth = "/agent/oauth"
+    sent = []
+
+    def provider(method, target, **kwargs):
+        assert kwargs["public"] is True
+        if target == metadata_url:
+            return {"resource": url, "authorization_servers": [issuer]}
+        if method == "GET":
+            assert target == issuer + "/.well-known/oauth-authorization-server"
+            return {"issuer": issuer, "authorization_endpoint": issuer + "/authorize",
+                    "token_endpoint": issuer + "/token", "registration_endpoint": issuer + "/register",
+                    "code_challenge_methods_supported": ["S256"], "token_endpoint_auth_methods_supported": ["none"],
+                    "authorization_response_iss_parameter_supported": True}
+        sent.append((target, kwargs))
+        if target == issuer + "/register":
+            assert kwargs["json"]["scope"] == "notes.read"
+            return {"client_id": "fixture-client"}
+        return {"access_token": "fixture-access", "token_type": "Bearer", "expires_in": 300}
+
+    discovery = []
+
+    def discover(user, servers):
+        discovery.append(servers)
+        return {key: [{"remote_name": "list", "description": "", "parameters": {}}] for key in servers}
+
+    monkeypatch.setattr(mcp_oauth, "public_response", lambda *a, **k: nullcontext(SimpleNamespace(
+        status=401, headers={"WWW-Authenticate": f'Bearer resource_metadata="{metadata_url}", scope="notes.read"'},
+    )))
+    monkeypatch.setattr(mcp_oauth, "public_addresses", lambda *a: [])
+    monkeypatch.setattr(mcp_oauth, "request_json", provider)
+    monkeypatch.setattr(mcp_catalog, "_request", discover)
+    assert client.get(oauth, headers=auth).json()["connections"] == []
+    payload = {"mcp_servers": {name: {"type": "streamable-http", "url": url}}}
+    assert client.put(mcp_config, headers=auth, json={"mcp_configs": payload}).status_code == 200
+    row, = client.get(oauth, headers=auth).json()["connections"]
+    assert row["name"] == name and row["configured"] and not row["connected"]
+
+    response = client.post(f"{oauth}/{name}/start", headers=auth)
+    assert response.status_code == 200
+    params = parse_qs(urlsplit(response.json()["authorization_url"]).query)
+    assert params["resource"] == [url] and params["scope"] == ["notes.read"]
+    assert params["redirect_uri"] == ["http://127.0.0.1:5173/api/agent/oauth/callback"]
+    callback = {"state": params["state"][0], "code": "fixture-code"}
+    assert client.post(f"{oauth}/callback", headers=auth, json=callback).status_code == 400
+    assert client.post(f"{oauth}/callback", headers=auth, json={**callback, "issuer": issuer}).status_code == 200
+    assert discovery[-1][name]["headers"]["Authorization"] == "Bearer fixture-access"
+    connected = client.get(oauth, headers=auth)
+    assert connected.json()["connections"][0]["connected"] and "fixture-access" not in connected.text
+    assert sent[-1][1]["data"]["resource"] == url
+
+    payload["mcp_servers"][name]["url"] = "https://tools.example.test/other"
+    assert client.put(mcp_config, headers=auth, json={"service_name": name, "mcp_configs": payload}).status_code == 200
+    assert not client.get(oauth, headers=auth).json()["connections"][0]["connected"]
+    assert not discovery[-1][name].get("headers")
+
+
+@pytest.mark.parametrize("address", ["127.0.0.1", "169.254.169.254", "192.168.1.100", "::1", "fe80::1"])
+def test_oauth_public_transport_does_not_connect_to_private_dns_records(address, monkeypatch):
+    from src.agent.tools import mcp_oauth
+
+    monkeypatch.setattr(mcp_oauth.socket, "getaddrinfo", lambda *a, **k: [(None, None, None, None, (address, 443))])
+    with pytest.raises(mcp_oauth.OAuthError, match="public HTTPS"):
+        mcp_oauth.public_addresses("tools.example.test", 443)
+
+
+def test_oauth_uses_configured_proxy_without_giving_up_tls_or_address_validation(monkeypatch):
+    from contextlib import ExitStack
+    from functools import lru_cache
+    from types import SimpleNamespace
+    from src.agent.tools import mcp_oauth
+
+    calls = []
+    proxy_url = "http://127.0.0.1:7897"
+    response = SimpleNamespace(status=200, close=lambda: None, release_conn=lambda: None)
+    pool = SimpleNamespace(
+        urlopen=lambda method, path, **kwargs: calls.append((method, path, kwargs["headers"])) or response,
+        close=lambda: None,
+    )
+
+    class Proxy:
+        def __init__(self, url, **kwargs):
+            assert url == proxy_url
+            assert kwargs["server_hostname"] == kwargs["assert_hostname"] == "tools.example.test"
+            assert kwargs["use_forwarding_for_https"] is False
+            calls.append("created")
+
+        def connection_from_host(self, host, port, *, scheme):
+            assert (host, port, scheme) == ("93.184.216.34", 443, "https")
+            return pool
+
+        def clear(self):
+            pass
+
+    monkeypatch.setattr(mcp_oauth, "ProxyManager", Proxy)
+    monkeypatch.setattr(mcp_oauth, "public_addresses", lambda host, port: ["93.184.216.34"])
+    monkeypatch.setattr(mcp_oauth.requests.utils, "get_environ_proxies", lambda url: {"https": proxy_url})
+    with ExitStack() as stack:
+        @lru_cache
+        def pools_for(origin):
+            return mcp_oauth.open_public_pools(origin, stack)
+
+        with mcp_oauth.public_response("GET", "https://tools.example.test/mcp", pools_for=pools_for) as received:
+            assert received.status == 200
+        with mcp_oauth.public_response("GET", "https://tools.example.test/metadata", pools_for=pools_for) as received:
+            assert received.status == 200
+    headers = {"Accept": "application/json", "Host": "tools.example.test"}
+    assert calls == ["created", ("GET", "/mcp", headers), ("GET", "/metadata", headers)]
 
 
 @pytest.mark.parametrize("name", ["kling-ai", "kling-ai-cn"])
@@ -257,6 +395,31 @@ def test_oauth_managed_key_persists_in_private_control_storage(runtime, monkeypa
             mcp_oauth.cipher()
 
 
+def test_wsl_dev_places_managed_oauth_key_in_private_linux_storage(runtime, tmp_path, monkeypatch):
+    from pathlib import Path
+    from src.agent.tools import mcp_oauth
+
+    if not hasattr(mcp_oauth.os, "getuid"):
+        pytest.skip("WSL test requires Linux paths")
+    monkeypatch.setenv("WSL_DISTRO_NAME", "test")
+    monkeypatch.setenv("TASI_DEV_OAUTH_PORT", "5173")
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    workspace = Path("/mnt/d/tasi-oauth-development-test/.agent-control")
+    path = mcp_oauth.managed_key_path(workspace)
+    assert path.is_relative_to(tmp_path / ".local" / "state")
+    assert path.parent.stat().st_mode & 0o777 == 0o700
+    assert mcp_oauth.managed_key_path(workspace) == path
+    link = mcp_oauth.os.link
+
+    def link_in_place(source, destination):
+        assert Path(source).parent == Path(destination).parent
+        link(source, destination)
+
+    monkeypatch.setattr(mcp_oauth, "managed_key_path", lambda directory: path)
+    monkeypatch.setattr(mcp_oauth.os, "link", link_in_place)
+    assert mcp_oauth.managed_key(lambda: b"fixture") == b"fixture"
+
+
 def test_oauth_tools_use_the_authorized_account_through_the_mcp_sdk(monkeypatch, development_tools):
     from mcp.server.fastmcp import FastMCP
     from mcp.server.transport_security import TransportSecuritySettings
@@ -276,7 +439,7 @@ def test_oauth_tools_use_the_authorized_account_through_the_mcp_sdk(monkeypatch,
         authorized.append(dict(scope["headers"]).get(b"authorization"))
         await app(scope, receive, send)
 
-    monkeypatch.setattr(mcp_oauth, "profile", lambda name: {"url": "https://notes.example.test/mcp"})
+    monkeypatch.setattr(mcp_oauth, "profile", lambda name, user=None: {"url": "https://notes.example.test/mcp"})
     grants = {("alice", "notes", "grant-a"): "account-a-token", ("bob", "notes", "grant-b"): "account-b-token"}
     monkeypatch.setattr(mcp_oauth, "token_for", lambda user, name, identity: grants[user, name, identity])
     real = httpx.AsyncClient

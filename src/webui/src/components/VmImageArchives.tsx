@@ -11,6 +11,7 @@ interface Props {
   archives: ReturnType<typeof useVmImageArchives>;
   current?: string | null;
   dockerActive?: boolean;
+  canActivate?: boolean;
   onActivate?: (id: string) => Promise<void>;
   onRefresh?: () => void;
   busy: boolean;
@@ -70,7 +71,7 @@ export function useVmImageArchives(api: ApiClient, active: "execution" | "images
   return { library, pending, failure, run, addImage };
 }
 
-export default function VmImageArchives({ api, tr, archives, current, dockerActive = true, onActivate, onRefresh, busy }: Props): JSX.Element {
+export default function VmImageArchives({ api, tr, archives, current, dockerActive = true, canActivate = true, onActivate, onRefresh, busy }: Props): JSX.Element {
   const picker = useRef<HTMLInputElement>(null);
   const { library, pending, failure, run } = archives;
   const locked = !!pending || busy;
@@ -126,7 +127,7 @@ export default function VmImageArchives({ api, tr, archives, current, dockerActi
             { title: tr("Actions", "操作"), key: "actions", width: onActivate ? 224 : 150, render: (_, item) =>
               <Space>
                 {onActivate && (item.id === current && dockerActive ? <Tag color="success">{tr("In use", "使用中")}</Tag>
-                  : <Button size="small" type="primary" disabled={locked}
+                  : <Button size="small" type="primary" disabled={locked || !canActivate}
                     loading={pending?.kind === "activate" && pending.id === item.id}
                     onClick={() => void run({ kind: "activate", id: item.id, apply: () => onActivate(item.id) })}>
                     {tr("Enable", "启用")}

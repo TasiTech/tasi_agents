@@ -57,6 +57,37 @@ def test_old_workspace_only_lists_outer_citation_manager(tmp_path: Path) -> None
     assert (workspace / package / "citation-manager" / "SKILL.md").is_file()
 
 
+def test_skill_catalog_lists_builtin_and_personal_manifests_without_provisioning(tmp_path, monkeypatch) -> None:
+    from src.agent.tools import skills_manager, workspace_paths
+    from src.api.sys_api import agent_api
+
+    builtin = tmp_path / "builtin"
+    workspace = tmp_path / "workspace"
+    alice = workspace / "alice" / "skills"
+    _write_skill(builtin / "shared", "shared")
+    _write_skill(alice / "personal", "personal")
+    monkeypatch.setattr(skills_manager, "get_builtin_resource_path", lambda *_: builtin)
+    monkeypatch.setattr(workspace_paths, "get_workspace_base_path", lambda: workspace)
+    time = 100.0
+    monkeypatch.setattr(agent_api, "monotonic", lambda: time)
+
+    alice_catalog = asyncio.run(agent_api.get_skills_api("alice"))
+    bob_catalog = asyncio.run(agent_api.get_skills_api("bob"))
+
+    assert alice_catalog.skills == ["personal", "shared"]
+    assert alice_catalog.skill_details["personal"]["source"] == "workspace"
+    assert "Use this skill." in alice_catalog.skill_details["personal"]["skill_md"]
+    assert alice_catalog.skill_details["shared"]["source"] == "builtin"
+    assert bob_catalog.skills == ["shared"]
+    assert not (alice / "shared").exists()
+    assert not (workspace / "bob").exists()
+
+    _write_skill(alice / "new", "new")
+    assert asyncio.run(agent_api.get_skills_api("alice")).skills == alice_catalog.skills
+    time += agent_api._SKILL_CATALOG_TTL
+    assert asyncio.run(agent_api.get_skills_api("alice")).skills == ["new", "personal", "shared"]
+
+
 def test_bundled_citation_manager_has_one_manifest() -> None:
     package = Path(__file__).resolve().parents[1] / "resource/skills/docs/academic/citation-manager"
     assert list(package.rglob("SKILL.md")) == [package / "SKILL.md"]

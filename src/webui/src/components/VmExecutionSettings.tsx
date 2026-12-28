@@ -9,6 +9,7 @@ interface Props {
   inventory?: VmInventory;
   dockerBackend: boolean;
   plainDocker?: boolean;
+  imageControllerReady: boolean;
   archives?: VmImageArchive[];
   archiveBusy: boolean;
   archiveError: boolean;
@@ -20,7 +21,7 @@ interface Props {
 const keys: (keyof VmResources)[] = ["vcpus", "memory_mib", "data_gib"];
 
 export default function VmExecutionSettings({
-  settings, inventory, dockerBackend, plainDocker, archives, archiveBusy, archiveError, onSave, onReload, tr,
+  settings, inventory, dockerBackend, plainDocker, imageControllerReady, archives, archiveBusy, archiveError, onSave, onReload, tr,
 }: Props): JSX.Element {
   const [messages, holder] = message.useMessage();
   const [draft, setDraft] = useState<VmExecution>();
@@ -37,7 +38,7 @@ export default function VmExecutionSettings({
   const current = settings.archive_id ?? "";
   const selected = value.archive_id ?? "";
   const container = dockerBackend && value.runtime === "docker";
-  const showImages = container;
+  const showImages = value.runtime === "docker";
   const options = inventory?.docker_capabilities;
   const active = settings.docker ?? options?.defaults;
   const docker = value.docker ?? active;
@@ -56,19 +57,24 @@ export default function VmExecutionSettings({
     || (container && !!docker && (!options || docker.gpu_count > maxGpu || (docker.network && !options.network)
       || (docker.ssh && (!docker.network || !options.ssh))
       || (docker.private_network && (!docker.network || !options.private_network))));
-  const imageChanged = showImages && current !== selected;
+  const imageChanged = container && current !== selected;
   const missing = imageChanged && !!selected && !archives?.some(item => item.id === selected);
   const changed = value.runtime !== settings.runtime || resourcesChanged || imageChanged || dockerChanged;
   const locked = pending || stale || archiveBusy;
+  const canSave = changed && !unsupported && !missing && !invalid.length && !invalidPrivate
+    && (!dockerBackend || imageControllerReady);
   const defaultName = tr("System default", "系统默认");
   const activeName = current ? archives?.find(item => item.id === current)?.filename ?? current.slice(0, 12) : defaultName;
   const inUse = tr("In use", "使用中");
-  const imageOptions = [{ value: "", label: current ? defaultName : `${defaultName} · ${inUse}` },
+  const imageOptions = [
+    ...(container ? [{ value: "", label: current ? defaultName : `${defaultName} · ${inUse}`, disabled: !imageControllerReady }] : []),
     ...(archives ?? []).map(item => ({
       value: item.id,
       label: [item.id === current && inUse, item.filename, item.id.slice(0, 12)].filter(Boolean).join(" · "),
       title: [item.filename, ...item.tags, item.id].join(" · "),
-    }))];
+      disabled: !imageControllerReady,
+    })),
+  ];
   const labels = { vcpus: "vCPU", memory_mib: tr("Memory (MiB)", "内存 (MiB)"),
     data_gib: dockerBackend ? tr("Workspace quota (GiB, soft)", "工作区配额 (GiB，软限制)") : tr("Data disk (GiB)", "数据盘 (GiB)") };
 
@@ -84,7 +90,7 @@ export default function VmExecutionSettings({
       if (stale) {
         await onReload();
       } else {
-        if (!changed || unsupported || missing || invalid.length || invalidPrivate) return;
+        if (!canSave) return;
         const policy = docker?.private_network ? { ...docker, private_networks: networks } : docker;
         await onSave(container && policy ? { ...value, docker: policy } : value);
         void messages.success(inventory || dockerBackend ? tr("Settings saved.", "设置已保存。")
@@ -113,7 +119,7 @@ export default function VmExecutionSettings({
     : failure ? tr("Save failed. Refresh and retry.", "保存失败，请刷新后重试。") : "";
 
   const allocation = <Flex vertical gap={5}>
-    <label id="vm-allocation">{showImages ? tr("Resource allocation", "资源分配")
+    <label id="vm-allocation">{container ? tr("Resource allocation", "资源分配")
       : dockerBackend ? tr("Resources per user container", "每用户容器资源") : tr("Resources per user VM", "每用户虚拟机资源")}</label>
     <Radio.Group aria-labelledby="vm-allocation" optionType="button" disabled={locked}
       value={custom ? "custom" : "node"} onChange={e => edit({
@@ -201,31 +207,37 @@ export default function VmExecutionSettings({
 
   return <Card size="small" title={tr("Global execution settings", "全局执行设置")}
     extra={<Button type="primary" size="small" loading={pending}
-      disabled={archiveBusy || (!stale && (!changed || unsupported || missing || !!invalid.length || invalidPrivate))} onClick={() => void submit()}>
+      disabled={archiveBusy || (!stale && !canSave)} onClick={() => void submit()}>
       {stale ? tr("Reload", "重新载入") : tr("Save settings", "保存设置")}
     </Button>}>
     {holder}
     <Flex vertical gap={10}>
-      <Flex gap={16} wrap="wrap" align={showImages ? "center" : "start"}>
-        <Flex vertical gap={10} style={{ flex: showImages ? "1 1 320px" : "0 1 245px", minWidth: 0, paddingTop: showImages ? 12 : 0 }}>
+      <Flex gap={16} wrap="wrap" align={container ? "center" : "start"}>
+        <Flex vertical gap={10} style={{ flex: showImages ? "1 1 320px" : "0 1 245px", minWidth: 0, paddingTop: container ? 12 : 0 }}>
           <Flex vertical gap={5}>
             <label htmlFor="vm-runtime">{tr("Runtime", "执行方式")}</label>
             <Select id="vm-runtime" value={value.runtime} disabled={pending || stale}
               onChange={runtime => edit({ runtime })} options={[
-                { value: "docker", label: plainDocker ? "Docker (runc)" : dockerBackend ? "Docker (Kata)" : "Docker",
+                { value: "docker", label: plainDocker ? "Docker (runc)" : dockerBackend ? "Docker (Kata)" : tr("Docker in VM", "虚拟机内的 Docker"),
                   disabled: !caps.runtimes.includes("docker") },
                 { value: "native", label: tr("Native sandbox (Linux bubblewrap)", "原生沙箱 (Linux bubblewrap)"), disabled: !caps.runtimes.includes("native") },
-              ]} />
+              ].filter(option => option.value === "docker" || !dockerBackend || !option.disabled)} />
           </Flex>
           {showImages && <Flex vertical gap={5}>
-            <label htmlFor="vm-archive">{tr("Docker image", "Docker 镜像")}</label>
-            <Select id="vm-archive" showSearch optionFilterProp="label" value={selected}
+            <label htmlFor="vm-archive">{container ? tr("Docker image", "Docker 镜像") : tr("Uploaded Docker images", "已上传的 Docker 镜像")}</label>
+            <Select id="vm-archive" showSearch optionFilterProp="label" value={container ? selected : undefined}
+              placeholder={archives?.length === 1 ? archives[0].filename : archives?.length
+                ? tr(`View ${archives.length} archives`, `查看 ${archives.length} 个镜像包`)
+                : tr("Image archives", "镜像包")}
+              notFoundContent={tr("No image archives", "暂无镜像包")}
               options={imageOptions} loading={archiveBusy && !archives} disabled={locked}
               status={archiveError || missing ? "error" : undefined}
               labelRender={({ label, value: id }) => label ?? String(id).slice(0, 12)}
-              onChange={id => edit({ archive_id: id || null })} />
+              onChange={id => { if (imageControllerReady) edit({ archive_id: id || null }); }} />
             {archiveError ? <Typography.Text type="danger" role="alert">
               {tr("Image list unavailable. Refresh to retry.", "镜像列表加载失败，请刷新重试。")}
+            </Typography.Text> : !imageControllerReady ? <Typography.Text type="secondary">
+              {tr("Connect a Docker execution controller to use these images.", "连接 Docker 执行控制器后可启用镜像。")}
             </Typography.Text> : imageChanged && <Typography.Text type="secondary" ellipsis={{ tooltip: true }}>
               {inUse} · {activeName}
             </Typography.Text>}

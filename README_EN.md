@@ -52,7 +52,7 @@ Use Python 3.12 or 3.13 on Linux and macOS. The Windows setup script uses Python
 From the repository root, install dependencies and start the API in the first terminal. Supply the initial administrator password on the first run.
 
 ```bash
-bash ./scripts/dev/install_env.sh
+bash ./scripts/dev/install_env.sh --sandbox docker
 read -r -s -p 'Initial admin password: ' DEFAULT_ADMIN_PASSWORD
 printf '\n'
 export DEFAULT_ADMIN_PASSWORD
@@ -133,6 +133,18 @@ bash scripts/release/build.sh --platform arm64 --variant api-webui-external --ve
 ```
 
 The build produces `dist/tasi-agents-<variant>-<version>.tar.gz` and its checksum. The default package includes the API, WebUI, execution controller, worker image, Kata offline media, and an Ubuntu 24.04 sandbox image for the target architecture. The Ubuntu image ships inside the package. See the [build guide](docs/install_en.md#8-build-an-offline-package) for variants with local MinerU, vector, or voice services.
+
+## Regression tests
+
+Run the API regression suite with the script below. It uses a temporary workspace and SQLite test data and requires the API and development dependencies. The application server does not need to be running. The script accepts pytest filtering and reporting options and exits with a nonzero status on failure.
+
+```bash
+uv run --group api --group dev python scripts/dev/run_api_tests.py
+uv run --group api --group dev python scripts/dev/run_api_tests.py -k generation -x
+uv run --group api --group dev --with coverage python scripts/dev/run_api_tests.py --coverage
+```
+
+If the dependencies are already installed, run `python scripts/dev/run_api_tests.py` with that environment's Python. Run the full Python suite and frontend checks separately.
 
 ```bash
 uv run --group full --group dev python -m pytest -q

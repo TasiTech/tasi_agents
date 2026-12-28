@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+from threading import get_ident
+from unittest.mock import Mock
 
 import pytest
 from fastapi import HTTPException
@@ -86,14 +88,28 @@ def test_register_duplicate_user_fails(monkeypatch, tmp_path) -> None:
 def test_login_user(monkeypatch, tmp_path) -> None:
     store_path = tmp_path / "users.json"
     monkeypatch.setattr(user_api, "get_user_store_path", lambda: store_path)
-    monkeypatch.setattr(user_api, "sync_user_resources", lambda user_id: {"agents": user_id})
+    sync = Mock(return_value={})
+    monkeypatch.setattr(user_api, "sync_user_resources", sync)
 
     _provision_admin(monkeypatch, "Alice")
+    sync.assert_called_once_with("alice")
+    sync.reset_mock()
+    request_thread = get_ident()
+    verification_threads = []
+    verify = user_api._verify_password
+
+    def verify_password(password, stored_hash):
+        verification_threads.append(get_ident())
+        return verify(password, stored_hash)
+
+    monkeypatch.setattr(user_api, "_verify_password", verify_password)
     logged_in = asyncio.run(login_user_api(LoginUserRequest(username="Alice", password="secret")))
 
     assert logged_in.result_code == 0
     assert logged_in.user_id == "alice"
     assert logged_in.role == "admin"
+    assert len(verification_threads) == 1 and verification_threads[0] != request_thread
+    sync.assert_not_called()
 
 
 def test_login_with_phone(monkeypatch, tmp_path) -> None:

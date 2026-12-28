@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 
 const SOURCE_FILE = "src/webui/src/pages/KnowledgeBasePage.tsx";
-const EXPECTED_FUNCTIONS = ["KnowledgeBasePage", "tasks"];
+const EXPECTED_FUNCTIONS = ["KnowledgeBasePage", "docTaskKey", "docTaskLabel", "isRecord", "metadataString", "normalizeKbTaskInfos", "normalizeSnapshotChunks", "previewChunkKey", "previewChunkPageLabel", "previewChunkTypeLabel", "stringifyUnknown", "task"];
 
 function readSource(): string {
   const projectRoot = process.env.PROJECT_ROOT;
@@ -44,8 +44,58 @@ describe(SOURCE_FILE, () => {
     expect(actual).toContain("KnowledgeBasePage");
   });
 
-  it("function exists #0002: tasks", () => {
+  it("function exists #0002: docTaskKey", () => {
     const actual = extractFunctionNames(readSource());
-    expect(actual).toContain("tasks");
+    expect(actual).toContain("docTaskKey");
+  });
+
+  it("function exists #0003: docTaskLabel", () => {
+    const actual = extractFunctionNames(readSource());
+    expect(actual).toContain("docTaskLabel");
+  });
+
+  it("function exists #0004: isRecord", () => {
+    const actual = extractFunctionNames(readSource());
+    expect(actual).toContain("isRecord");
+  });
+
+  it("function exists #0005: metadataString", () => {
+    const actual = extractFunctionNames(readSource());
+    expect(actual).toContain("metadataString");
+  });
+
+  it("function exists #0006: normalizeKbTaskInfos", () => {
+    const actual = extractFunctionNames(readSource());
+    expect(actual).toContain("normalizeKbTaskInfos");
+  });
+
+  it("function exists #0007: normalizeSnapshotChunks", () => {
+    const actual = extractFunctionNames(readSource());
+    expect(actual).toContain("normalizeSnapshotChunks");
+  });
+
+  it("function exists #0008: previewChunkKey", () => {
+    const actual = extractFunctionNames(readSource());
+    expect(actual).toContain("previewChunkKey");
+  });
+
+  it("function exists #0009: previewChunkPageLabel", () => {
+    const actual = extractFunctionNames(readSource());
+    expect(actual).toContain("previewChunkPageLabel");
+  });
+
+  it("function exists #0010: previewChunkTypeLabel", () => {
+    const actual = extractFunctionNames(readSource());
+    expect(actual).toContain("previewChunkTypeLabel");
+  });
+
+  it("function exists #0011: stringifyUnknown", () => {
+    const actual = extractFunctionNames(readSource());
+    expect(actual).toContain("stringifyUnknown");
+  });
+
+  it("function exists #0012: task", () => {
+    const actual = extractFunctionNames(readSource());
+    expect(actual).toContain("task");
   });
 });

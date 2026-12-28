@@ -16,6 +16,7 @@ from src.common.constants import RETRIEVAL_TYPE_REGEX
 from src.doc_processor import process_doc
 from src.common import handle_query, logger, KBOperResultCode, g_config, database_client
 from src.knowledge_base import KnowledgeDBFactory
+from src.knowledge_base.kb_defs import Chunk
 from src.knowledge_base.knowledge_databases.base_db import RegexSearchError
 from src.knowledge_base.tuning import TuningBaseline, TuningCase, TuningOptions, TuningRun, baseline_key, summarize_case
 from src.api.base_api import BaseResponse, raise_http_exception
@@ -401,9 +402,11 @@ async def knowledge_tasks_info(req: KnowledgeBaseGetTasksInfoRequest = Body(...)
             for task_id in req.task_ids:
                 task_info = database_client.hget(f"task_{req.user_id}", task_id)
                 logger.debug(f"task_info for task_id {task_id} --- {task_info}")
-                task_infos.append(task_info)
+                if isinstance(task_info, dict):
+                    task_infos.append(task_info)
         else:
-            task_infos = database_client.hgetall(f"task_{req.user_id}")
+            task_infos = [info for info in database_client.hgetall(f"task_{req.user_id}").values()
+                          if isinstance(info, dict)]
 
     except Exception as e:
         logger.error(f"knowledge_tasks_info error: {e}")
@@ -449,10 +452,6 @@ async def knowledge_update_chunk(req: KnowledgeBaseUpdateChunkRequest = Body(...
     if not req.user_id or not req.kb_id or not req.chunk_id:
         raise_http_exception(KBOperResultCode.KB_RESULT_CODE_INVALID_INPUT,
                              "user_id, kb_id and chunk_id must be provided")
-    if req.content is None:
-        raise_http_exception(KBOperResultCode.KB_RESULT_CODE_INVALID_INPUT,
-                             "content must be provided")
-
     knowledge_db = _get_knowledge_db(req.user_id)
     updated = knowledge_db.update_chunk(req.kb_id, req.chunk_id, req.content, doc_id=req.doc_id)
     if not updated:
@@ -483,7 +482,6 @@ async def knowledge_delete_kb(req: KnowledgeBaseDeleteRequest = Depends()):
     database_client.srem(f"kbs_{req.user_id}", req.kb_id)
     knowledge_db = _get_knowledge_db(req.user_id)
     knowledge_db.delete_kb(req.kb_id)
-    database_client.delete(config_key(req.user_id, req.kb_id))
     database_client.delete(baseline_key(req.user_id, req.kb_id))
     return BaseResponse(result_code=KBOperResultCode.KB_RESULT_CODE_SUCCESS, result_message=f'knowledge kb {req.kb_id} was deleted')
 
@@ -675,8 +673,9 @@ async def knowledge_retrieval_picture(req: KnowledgeBasePictureRetrievalRequest 
                                                      metadata=metadata_filter)
 
         for chunk in chunk_list:
-            total_chunk_len += len(getattr(chunk, "content", ""))
-        total_chunk_list.extend(chunk_list)
+            reference = chunk.dict() if isinstance(chunk, Chunk) else chunk
+            total_chunk_len += len(reference.get("content") or "")
+            total_chunk_list.append(reference)
 
     logger.debug(f"total_chunk_list -------- {total_chunk_list}")
     await run_in_threadpool(record_activity, req.user_id, knowledge_base=(req.user_id, req.kb_id), kb_calls=1)

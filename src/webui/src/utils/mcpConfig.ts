@@ -2,6 +2,7 @@ import type { WorkflowTool } from "../api/client";
 import type { TranslateFn } from "../types";
 
 export type McpServers = Record<string, Record<string, unknown>>;
+export type McpClearField = "args" | "env" | "headers";
 export const MCP_SECRET_MASK = "****";
 
 export function validMcpPem(pem: unknown): pem is string {
@@ -63,7 +64,8 @@ export function mcpIssueText(code: string | undefined, tr: TranslateFn): string 
 export function mcpServiceRows(servers: McpServers, tools: WorkflowTool[], oauthServices: string[] = []) {
   const rows = new Map<string, { name: string; transport: string; tools: WorkflowTool[] }>();
   for (const [name, config] of Object.entries(servers)) {
-    const transport = typeof config.url !== "string" ? "stdio" : config.type === "sse" ? "SSE" : "Streamable HTTP";
+    const type = mcpTransportType(config);
+    const transport = type === "stdio" ? "stdio" : type === "sse" ? "SSE" : "Streamable HTTP";
     rows.set(`mcps.${name}`, { name, transport, tools: [] });
   }
   for (const name of oauthServices) {
@@ -73,6 +75,17 @@ export function mcpServiceRows(servers: McpServers, tools: WorkflowTool[], oauth
     if (tool.mcp_service && tool.mcp_tool) rows.get(`mcps.${tool.mcp_service}`)?.tools.push(tool);
   }
   return rows;
+}
+
+export function mcpTransportType(config: Record<string, unknown>): "stdio" | "sse" | "streamable-http" {
+  if (config.type === "sse") return "sse";
+  if (config.type === "stdio" || (config.type === undefined && typeof config.url !== "string")) return "stdio";
+  return "streamable-http";
+}
+
+export function savedMcpStartup(config: Record<string, unknown>, exampleArgs?: string[]): string {
+  const args = exampleArgs ?? (config.args_configured === true ? [MCP_SECRET_MASK] : []);
+  return formatMcpStartup(String(config.command ?? ""), args);
 }
 
 export function formatMcpStartup(command: string, args: string[]): string {
@@ -133,7 +146,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value && typeof value === "object" && !Array.isArray(value));
 }
 
-export function validateMcpServers(value: unknown, tr: TranslateFn): McpServers {
+export function validateMcpServers(value: unknown, tr: TranslateFn, editing = false): McpServers {
   const entries = isRecord(value) ? Object.entries(value) : [];
   if (!entries.length) {
     throw new Error(tr("Enter at least one MCP service.", "请填写至少一个 MCP 服务。"));
@@ -149,7 +162,7 @@ export function validateMcpServers(value: unknown, tr: TranslateFn): McpServers 
       throw new Error(tr("Each service needs a configuration object.", "每个服务的配置都应为 JSON 对象。"));
     }
     const type = config.type ?? ("url" in config ? "streamable-http" : "stdio");
-    mcpTlsOptions(config, tr);
+    mcpTlsOptions(config, tr, editing);
     if (type === "stdio") {
       const command = typeof config.command === "string" ? config.command.trim() : "";
       const args = config.args ?? [];
@@ -164,9 +177,10 @@ export function validateMcpServers(value: unknown, tr: TranslateFn): McpServers 
     }
     const url = typeof config.url === "string" ? config.url.trim() : "";
     try {
-      const address = new URL(url);
-      if (!/^https?:\/\//i.test(url) || address.username || address.password || address.hash || "command" in config) {
-        throw new Error();
+      if ("command" in config) throw new Error();
+      if (!(editing && !url && config.url_configured === true)) {
+        const address = new URL(url);
+        if (!/^https?:\/\//i.test(url) || address.username || address.password || address.hash) throw new Error();
       }
     } catch {
       throw new Error(tr("Enter a valid HTTP(S) URL without credentials or a fragment.", "请填写有效的 HTTP(S) 连接地址，认证信息可填在请求头中。"));

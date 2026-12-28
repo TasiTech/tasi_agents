@@ -50,6 +50,10 @@ LoopAgent、LiveAgent 和使用它们的工作流节点在正式执行前，从�
 
 已发出的模型或远程工具请求不能保证立即终止网络对端。界面可以先显示停止结果，但服务端保留其活动名额直到本地监听线程退出，避免通过反复取消绕过容量限制。
 
+使用 `auto` 时，明确的简单问题直接交给问答智能体。联网查询、工作区检查、实际执行和知识库检索按所需能力筛选，意图不明确或有多个合适候选时由模型结合对话判断。查询或执行没有得到工具结果时，自动路由的工具型智能体会说明未能核实。输入 `@智能体名称` 可指定本轮智能体。
+
+可在任务运行中追加文字。智能体在生成期间接收新消息，并沿用当前任务、会话和工作区继续处理。如果工具已经开始运行，智能体将在当前工具步骤完成后使用追加消息和已有结果。多条消息按接收顺序处理。选择「停止回复」会取消任务，未应用的追加消息保留在运行记录中。
+
 状态、事件、审批及会话授权存放在 workspace 根目录 `.agent-control/runs.sqlite3`，不挂载进执行沙箱。完成记录保留 24 小时，新任务触发清理。事件数量默认上限 20000、总大小 32 MiB，超限停止本轮任务。多服务器部署可按账号分配独立工作区和执行节点。见 [多服务器执行](collaboration.md#多服务器执行)。
 
 ## API
@@ -62,6 +66,7 @@ LoopAgent、LiveAgent 和使用它们的工作流节点在正式执行前，从�
 | GET | `/chat/runs?session_id=...` | 列出当前会话最近 20 个 Run |
 | GET | `/chat/runs/{id}` | 状态与事件位置 |
 | GET | `/chat/runs/{id}/events?after=0` | NDJSON 订阅，从最后收到的序号之后续接 |
+| POST | `/chat/runs/{id}/messages` | 给运行中的智能体追加文字。请求字段为 `text`、`client_request_id`，可选当前 `agent_name`。同一请求 ID 可安全重试 |
 | POST | `/chat/runs/{id}/cancel` | 取消 Run |
 | POST | `/chat/run_requests/{request_id}/cancel` | 取消启动请求，包括尚未创建的 Run |
 | GET | `/chat/approvals?session_id=...` | 当前会话待审批调用 |
@@ -69,7 +74,7 @@ LoopAgent、LiveAgent 和使用它们的工作流节点在正式执行前，从�
 | DELETE | `/chat/tool_grants?session_id=...` | 清除本人会话的记忆授权 |
 | GET/PUT | `/chat/runtime_settings` | 管理员读取/保存运行策略；PUT 请求为 `{ "settings": { ... } }` |
 
-事件包括 `chunk`、`approval` 和 `status`，每条包含递增 `seq`。`chunk` 的 `chunk` 字段沿用 `AppResponseMessage`。重连时传最后已处理的序号即可避免重复显示。原 `/chat/interact_chat` 保留为连接模式接口；WebUI 使用新的后台接口。
+事件包括 `chunk`、`approval` 和 `status`，每条包含递增 `seq`。`chunk` 的 `chunk` 字段沿用 `AppResponseMessage`。`followup_turn` 标记追问开始处理。重连时传最后已处理的序号即可避免重复显示。原 `/chat/interact_chat` 保留为连接模式接口；WebUI 使用新的后台接口。
 
 ```bash
 python -m pytest test/test_agent_runtime.py test/test_runtime_api.py -q

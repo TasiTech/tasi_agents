@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { ApiClient } from "../api/client";
 import ListPagination, { useListPagination } from "../components/ListPagination";
+import { FilePreviewDialog } from "../components/FilePreview";
+import { filePreviewKind, type PreviewFile } from "../utils/filePreview";
 import type { TranslateFn } from "../types";
 
 interface DocumentsPageProps {
@@ -41,30 +43,9 @@ const SUPPORTED_UPLOAD_ACCEPT = [
   ".tiff",
 ].join(",");
 
-function isRenderable(name: string): boolean {
-  const lower = name.toLowerCase();
-  return [
-    ".html",
-    ".htm",
-    ".pdf",
-    ".md",
-    ".markdown",
-    ".txt",
-    ".json",
-    ".svg",
-    ".png",
-    ".jpg",
-    ".jpeg",
-    ".gif",
-    ".webp",
-    ".docx",
-    ".xlsx",
-    ".pptx",
-  ].some((suffix) => lower.endsWith(suffix));
-}
-
 export default function DocumentsPage({ api, userId, tr }: DocumentsPageProps): JSX.Element {
   const [docs, setDocs] = useState<DocRow[]>([]);
+  const [previewFile, setPreviewFile] = useState<PreviewFile>();
   const [uploadFiles, setUploadFiles] = useState<File[]>([]);
   const [uploadDocVersion, setUploadDocVersion] = useState("");
   const [selectedDocIds, setSelectedDocIds] = useState<Set<string>>(new Set());
@@ -252,9 +233,7 @@ export default function DocumentsPage({ api, userId, tr }: DocumentsPageProps): 
       </div>
       <div className="table-like document-table">
         {pagination.items.map((doc) => {
-          const renderUrl = api.fileRenderUrl(userId, { docId: doc.docId });
           const downloadUrl = api.fileDownloadUrl(userId, { docId: doc.docId });
-          const canRender = isRenderable(doc.docName);
           const selected = selectedDocIds.has(doc.docId);
           return (
             <div
@@ -275,13 +254,10 @@ export default function DocumentsPage({ api, userId, tr }: DocumentsPageProps): 
                 </span>
               </div>
               <div className="row-actions">
-                {canRender ? (
-                  <a className="document-action-button" href={renderUrl} target="_blank" rel="noreferrer">
-                    {tr("Preview", "预览")}
-                  </a>
-                ) : (
-                  <button disabled>{tr("Preview", "预览")}</button>
-                )}
+                <button type="button" disabled={!filePreviewKind(doc.docName)}
+                  onClick={() => setPreviewFile({ filename: doc.docName, docId: doc.docId })}>
+                  {tr("Preview", "预览")}
+                </button>
                 <a className="document-action-button" href={downloadUrl} target="_blank" rel="noreferrer">
                   {tr("Download", "下载")}
                 </a>
@@ -296,6 +272,7 @@ export default function DocumentsPage({ api, userId, tr }: DocumentsPageProps): 
       </div>
 
       <ListPagination {...pagination} tr={tr} />
+      <FilePreviewDialog api={api} userId={userId} file={previewFile} tr={tr} onClose={() => setPreviewFile(undefined)} />
 
       {error && <p className="error-text">{error}</p>}
       {notice && <p className="ok-text">{notice}</p>}

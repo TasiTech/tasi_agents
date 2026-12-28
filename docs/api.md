@@ -56,11 +56,13 @@ curl http://127.0.0.1:10706/
 | `user_id` | `string` | 是 | 用户 ID。用于定位用户工作区、用户文档、知识库、历史记录和智能体配置。 |
 | `session_id` | `string` | 是 | 会话 ID。相同 `session_id` 的请求会写入同一组历史记录。 |
 | `response_type` | `string` | 是 | 响应类型。可选值：`text`、`audio`、`mixed`。 |
-| `agent_name` | `string` | 是 | 要加载的智能体名称，例如 `root_agent`、`rag_agent` 或用户自定义智能体名。 |
+| `agent_name` | `string` | 否 | 默认 `auto`，从当前账号可用的智能体中为本轮选择。传入具体名称可直接指定智能体。 |
 | `agent_args` | `object` | 否 | 运行时参数，会传给智能体实例。详见下方 `agent_args`。 |
 | `reasoning_enabled` | `boolean \| null` | 否 | 请求级推理开关；同名 `agent_args.reasoning_enabled` 优先。省略或 `null` 时使用智能体配置。 |
 | `message` | `object` | 否 | 当前用户输入。至少提供 `text`、`audio`、`image`/`images` 之一；纯事件场景可提供 `event`。 |
 | `history` | `array<object>` | 否 | 传给智能体的上下文历史。可为空数组；格式详见下方 `history`。 |
+
+`agent_name` 为 `auto` 时，`message.text` 可用 `@智能体名称` 指定本轮智能体，例如 `@weather 帮我查天气`。名称含空格时用 `@"Research Team"`。文字前缀与具体 `agent_name` 同时提供时，以 `agent_name` 为准。每轮可使用不同的智能体，并沿用相同的 `session_id`。`POST /chat/runs` 使用同样的选择规则。
 
 `agent_args` 常用字段：
 
@@ -2765,3 +2767,122 @@ curl "http://127.0.0.1:10706/tasks/live_queue?user_id=default_user&limit=20&sess
   }
 }
 ```
+
+## 其他 API 路由
+
+### 会话执行与审计
+
+- `GET /chat/approvals`
+- `GET /chat/runs`
+- `POST /chat/runs`
+- `GET /chat/runs/{run_id}`
+- `GET /chat/runs/{run_id}/events`
+- `POST /chat/runs/{run_id}/messages`
+- `POST /chat/runs/{run_id}/cancel`
+- `POST /chat/run_requests/{request_id}/cancel`
+- `POST /chat/approvals/{approval_id}/decision`
+- `DELETE /chat/tool_grants`
+- `GET /chat/runtime_settings`
+- `PUT /chat/runtime_settings`
+- `PATCH /chat/runtime_settings/concurrency`
+- `GET /chat/task_monitor`
+- `GET /chat/task_monitor/tool_stats`
+- `GET /chat/task_monitor/{task_id}/audit`
+- `POST /chat/task_monitor/{task_id}/cancel`
+- `GET /chat/task_nodes`
+- `GET /chat/usage`
+- `GET /chat/usage/rankings`
+- `PUT /chat/usage/quota`
+
+### 对话发布
+
+- `POST /chat/publication`
+- `DELETE /chat/publication`
+- `POST /chat/embed`
+
+### 智能体版本与 MCP
+
+- `POST /agent/generate_workflow`
+- `GET /agent/prompts`
+- `GET /agent/revisions/{kind}/{name}`
+- `GET /agent/revisions/{kind}/{name}/{version}`
+- `POST /agent/revisions/{kind}/{name}`
+- `POST /agent/revisions/{kind}/{name}/publish`
+- `POST /agent/revisions/agent/{name}/rollback`
+- `GET /agent/oauth`
+- `GET /agent/oauth/callback`
+- `POST /agent/oauth/callback`
+- `POST /agent/oauth/{name}/discover`
+- `POST /agent/oauth/{name}/start`
+- `DELETE /agent/oauth/{name}`
+
+### 会话历史与项目
+
+- `GET /history/session_summaries`
+- `GET /history/branch_points`
+- `POST /history/branch`
+- `GET /history/projects`
+- `POST /history/projects`
+- `PUT /history/projects/{project_id}`
+- `DELETE /history/projects/{project_id}`
+- `POST /history/project_session`
+- `GET /history/session_project`
+- `PUT /history/session_project`
+
+### 登录会话与用户画像
+
+- `GET /user/session`
+- `POST /user/session/refresh`
+- `POST /user/logout`
+- `GET /user/personalization`
+- `PUT /user/personalization`
+- `DELETE /user/personalization`
+- `DELETE /user/personalization/learned`
+- `DELETE /user/personalization/suggestions`
+
+### 团队
+
+- `GET /teams`
+- `POST /teams`
+- `GET /teams/{team}`
+- `PUT /teams/{team}/members/{account}`
+- `DELETE /teams/{team}/members/{account}`
+- `POST /teams/{team}/shares`
+- `DELETE /teams/{team}/shares/{item}`
+- `POST /teams/{team}/shares/{item}/copy`
+
+### 知识库调优
+
+- `GET /kb/knowledge_tuning/baseline`
+- `POST /kb/knowledge_tuning/baseline`
+- `POST /kb/knowledge_tuning/compare`
+
+### 执行沙箱
+
+- `GET /sandbox/status`
+- `PUT /sandbox/settings`
+- `POST /sandbox/probe`
+- `GET /sandbox/instances`
+- `POST /sandbox/instances`
+- `POST /sandbox/instances/{container_id}/{action}`
+- `POST /sandbox/instances/{container_id}/save-image`
+- `GET /sandbox/images`
+- `POST /sandbox/images/upload`
+- `POST /sandbox/images/delete`
+- `GET /sandbox/images/{image_id}/export`
+- `PUT /sandbox/vm/execution`
+- `PUT /sandbox/vm/settings`
+- `DELETE /sandbox/vm/settings`
+- `POST /sandbox/vm/test`
+- `GET /sandbox/vms`
+- `POST /sandbox/vms/stop`
+- `POST /sandbox/vms/cancel`
+- `POST /sandbox/vms/save-image`
+- `GET /sandbox/vm/images`
+- `POST /sandbox/vm/images/upload`
+- `POST /sandbox/vm/images/delete`
+- `GET /sandbox/vm/images/{archive_id}/export`
+
+### 沙箱产物
+
+- `GET /file/sandbox_artifacts`

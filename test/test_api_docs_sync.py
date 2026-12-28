@@ -1,12 +1,12 @@
 import re
 from pathlib import Path
 
-from fastapi.routing import APIWebSocketRoute
+from fastapi.routing import APIRoute, APIWebSocketRoute
 
 from src.app import app
 
 
-DOC_HEADING_RE = re.compile(r"### `(?:(GET|POST|PUT|DELETE|PATCH|WS|WebSocket)\s+)?([^`]+)`")
+DOC_ROUTE_RE = re.compile(r"^(?:### |-[ ]+)`(GET|POST|PUT|DELETE|PATCH|WS|WebSocket)\s+([^`]+)`", re.MULTILINE)
 
 
 def _collect_api_routes() -> set[tuple[str, str]]:
@@ -14,15 +14,14 @@ def _collect_api_routes() -> set[tuple[str, str]]:
     for path, methods in app.openapi()["paths"].items():
         for method in methods:
             routes.add((method.upper(), path))
-    routes.update(_collect_websocket_routes(app.router.routes))
+    routes.update(("WS", path) for path, route in iter_api_routes(app.router.routes) if isinstance(route, APIWebSocketRoute))
     return routes
 
 
-def _collect_websocket_routes(routes, prefix: str = "") -> set[tuple[str, str]]:
-    websocket_routes: set[tuple[str, str]] = set()
+def iter_api_routes(routes, prefix: str = ""):
     for route in routes:
-        if isinstance(route, APIWebSocketRoute):
-            websocket_routes.add(("WS", f"{prefix}{route.path}"))
+        if isinstance(route, (APIRoute, APIWebSocketRoute)):
+            yield f"{prefix}{route.path}", route
             continue
 
         original_router = getattr(route, "original_router", None)
@@ -31,14 +30,13 @@ def _collect_websocket_routes(routes, prefix: str = "") -> set[tuple[str, str]]:
             continue
 
         child_prefix = f"{prefix}{getattr(include_context, 'prefix', '')}"
-        websocket_routes.update(_collect_websocket_routes(original_router.routes, child_prefix))
-    return websocket_routes
+        yield from iter_api_routes(original_router.routes, child_prefix)
 
 
 def _documented_routes(path: str) -> set[tuple[str, str]]:
     text = Path(path).read_text(encoding="utf-8")
     documented: set[tuple[str, str]] = set()
-    for method, route_path in DOC_HEADING_RE.findall(text):
+    for method, route_path in DOC_ROUTE_RE.findall(text):
         normalized_method = "WS" if method in {"WS", "WebSocket"} else method
         documented.add((normalized_method, route_path.strip()))
     return documented
@@ -48,4 +46,8 @@ def test_api_docs_list_all_current_routes() -> None:
     actual_routes = _collect_api_routes()
     for doc_path in ("docs/api.md", "docs/api_en.md"):
         documented_routes = _documented_routes(doc_path)
-        assert documented_routes == actual_routes
+        missing = sorted(actual_routes - documented_routes)
+        stale = sorted(documented_routes - actual_routes)
+        assert not missing and not stale, (
+            f"{doc_path}\nUndocumented: {missing}\nStale: {stale}"
+        )

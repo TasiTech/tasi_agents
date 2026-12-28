@@ -13,7 +13,7 @@ This guide explains how to run TASI-AGENTS from source, Docker, or the offline i
   - Linux / macOS: Python 3.12 or 3.13.
   - Windows: Python 3.12.
 - Node.js LTS with npm: required for installing and running the React WebUI.
-- Docker: required only for container deployment or offline packages.
+- Docker: a local Docker Engine is required for the Linux/WSL developer scripts, container deployments, and offline packages.
 - GPU driver: required only when using local MinerU, vLLM embedding/rerank/image-embedding, or ASR/TTS services. Offline packages support `cuda` and `ascend` vLLM runtimes.
 
 ---
@@ -34,12 +34,12 @@ cd tasi_agents
 Use this for local development, frontend/backend debugging, and source-code changes.
 
 ```bash
-./scripts/dev/install_env.sh
+./scripts/dev/install_env.sh --sandbox docker
 ./scripts/dev/run_server.sh
 ./scripts/dev/run_webui.sh --port 5173
 ```
 
-`install_env.sh` prepares `.venv` and WebUI dependencies. The development API defaults to `127.0.0.1:10706`, and this WebUI example uses `127.0.0.1:5173`. Follow the [README development steps](../README_EN.md#development) to set the first administrator password.
+`--sandbox docker` selects Docker runc. Use `--sandbox kata` on a Linux host with Kata support. The installer prepares Python, WebUI dependencies, and both execution images. The backend launcher reuses the installed selection and starts the execution controller before the API. A failed runtime isolation check pauses tools and keeps chat and read-only retrieval available. The API defaults to `127.0.0.1:10706` and the WebUI to `127.0.0.1:5173`. Follow the [README development steps](../README_EN.md#development) to set the first administrator password.
 
 Windows PowerShell:
 
@@ -171,10 +171,10 @@ Explanation: `webui` also starts `api`; `kb` expands to `vllm-embedding`, `vllm-
 
 ## 3. Install the Source Runtime Environment
 
-Linux / macOS / Git Bash:
+Linux / WSL:
 
 ```bash
-./scripts/dev/install_env.sh
+./scripts/dev/install_env.sh --sandbox docker
 ```
 
 Windows PowerShell:
@@ -187,7 +187,7 @@ The installer creates or reuses `.venv` under the repository root, installs back
 
 Additional notes:
 
-- The Linux / macOS script looks for Python 3.13/3.12 first. If neither is available, it tries a supported system package manager, then falls back to `uv python install 3.12`.
+- The Linux / WSL script looks for Python 3.13 or 3.12 first. It can install Python through a supported package manager or uv. Kata setup reuses a verified local archive when available.
 - The Windows script looks for Python 3.12 through `py -3.12`, `python3.12`, and common install paths. If it is missing, the script tries to install Python 3.12 with `winget`.
 - On Windows, `requirements.txt` skips the main MinerU package to keep the normal pip install stable. The script then installs `mineru[core]` separately with `uv`, retrying once with the Aliyun PyPI mirror if the default index cannot resolve MinerU.
 - To inspect script options, run `./scripts/dev/install_env.sh --help` or `.\scripts\dev\install_env.ps1 -Help`.

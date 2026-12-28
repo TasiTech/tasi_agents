@@ -221,9 +221,10 @@ def test_build_full_offline_kit_from_clean_source(tmp_path, args, custom):
     # secrets are used by this test.
     release = tmp_path / "scripts/release"
     shutil.copytree(ROOT / "scripts/release", release)
-    for name in ("src/agent/sandbox/image_archive.py", "scripts/vm/README.md",
+    for name in ("src/agent/sandbox/image_archive.py", "src/common/startup_settings.py", "scripts/vm/README.md",
                  "docker/Dockerfile.execution-controller",
                  "docker/ubuntu24.04/Dockerfile",
+                 "docker/docker-compose.onlyoffice.yml",
                  "docker/docker-compose.package.yml", "docker/docker-compose.package.webui-tls.yml",
                  "docker/docker-compose.sandbox.yml", "docs/offline_sandbox.md", "docs/docker_execution.md",
                  "docs/vm_release.md", "docs/vm_guest.md", "docs/vm_node.md", "docs/vm_packages.md"):
@@ -301,6 +302,8 @@ source scripts/release/build.sh --version kit "$@"
         assert "--build-arg CONTROLLER_BASE_IMAGE=tasi-agents/execution-controller:cached" in controller
         context = (tmp_path / "controller-context").read_text().splitlines()
         assert "src/agent/vm/docker_backend.py" in context
+        assert "src/agent/vm/moby-24.0.9-seccomp.json" in context
+        assert "src/agent/vm/moby-24.0.9-seccomp.LICENSE" in context
         assert all(path.startswith(("src/agent/vm/", "src/agent/sandbox/image_archive.py",
                                     "docker/Dockerfile.execution-controller")) and "__pycache__" not in path
                    for path in context)
@@ -339,7 +342,7 @@ source scripts/release/build.sh --version kit "$@"
         if "--sandbox-image" not in args:
             assert archive.extractfile(f"{name}/images/sandbox/{manifest['default']}").read() == ubuntu_cache.read_bytes()
         assert archive.getmember(f"{name}/install_kata.sh").mode & 0o111
-    assert {f"{name}/{script}" for script in ("install.sh", "README.md", "offline_sandbox.py",
+    assert {f"{name}/{script}" for script in ("install.sh", "README.md", "offline_sandbox.py", "startup_settings.py",
             "install_kata.sh", "start_execution_controller.sh")} <= files
     assert not ({f"{name}/workspace", f"{name}/.env", f"{name}/.bootstrap"} & files)
     if not args:

@@ -1,9 +1,16 @@
+import asyncio
 from queue import Queue
 from types import SimpleNamespace
 
+import pytest
+from starlette.websockets import WebSocketState
+
 from src.apps.bi_streaming_app import BiStreamingApp
 from src.audio.audio_message import AsrOutputMessage
-from src.common.messages import ChunkMessage
+from src.common.constants import EOS
+from src.common.messages import AppRequestMessage, AppResponseMessage, ChunkMessage
+from src.common.session_store import append_session_message
+from test.test_agent_runtime import runtime
 
 
 class _DummyTts:
@@ -177,6 +184,84 @@ def test_generate_streams_response_without_persisting_assistant(monkeypatch) -> 
     assert [(item["role"], item["content"]) for item in persisted] == [("user", "hello")]
     queued = [app.response_queue.get_nowait().chunk_message.content for _ in range(app.response_queue.qsize())]
     assert queued == ["part one", "part two"]
+
+
+def test_sandbox_voice_call_routes_recognized_turn_through_run_service(runtime, monkeypatch):
+    from src.agent import vm
+    from src.agent.agents_manager import AgentsManager
+    from src.agent.vm import client
+
+    monkeypatch.setattr(vm, "configured", lambda: True)
+    monkeypatch.setenv("TASI_REQUIRE_VM", "true")
+    monkeypatch.setenv("TASI_VM_USERS", "alice")
+    monkeypatch.setattr(AgentsManager, "create_agent", lambda *a, **kw: pytest.fail("created host agent"))
+    monkeypatch.setattr("src.apps.bi_streaming_app.append_session_message",
+                        lambda **kw: pytest.fail("duplicate voice transcript"))
+    append_session_message(user_id="alice", session_id="s", role="user", content="earlier request")
+    forwarded = []
+
+    class Sandbox:
+        def __init__(self, req, config):
+            forwarded.append((req, config))
+            self.req = req
+
+        def run(self):
+            for chunk in (
+                ChunkMessage(chunk_type="intermediate_chunk", data_type="tool_result", content="TEST RESULT", time="t"),
+                ChunkMessage(chunk_type="final_chunk", data_type="text", content="任务完成。", time="t"),
+            ):
+                yield AppResponseMessage(user_id=self.req.user_id, session_id=self.req.session_id,
+                                         agent_name=self.req.agent_name, chunk_message=chunk).model_dump_json() + "\n"
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(client, "RemoteApp", Sandbox)
+    app = _build_test_app(generating=False, tts_running=True)
+    app.user_id = "alice"
+    app._closed = False
+    app._agent_binding = None
+    app.agent_args = {}
+
+    async def receive():
+        data = AppRequestMessage(user_id="must-not-replace-actor", session_id="s", agent_name="loop_agent")
+        return {"type": "websocket.receive", "text": data.model_dump_json()}
+
+    app.client_ws = SimpleNamespace(application_state=WebSocketState.CONNECTED, receive=receive)
+    asyncio.run(app.listen())
+    app.on_asr_message(AsrOutputMessage(result_type="final", text="帮我检查工作区"))
+    app.generate()
+
+    (req, config), = forwarded
+    assert config["agent_class"] == "LoopAgent"
+    assert req.user_id == "alice" and req.session_id == "s" and req.response_type == "text"
+    assert req.message.text == "帮我检查工作区" and req.message.audio is None
+    assert req.history[0]["content"] == "earlier request"
+    assert req.agent_args["_agent_run_id"].startswith("run-")
+    assert [app.response_queue.get_nowait().chunk_message.content for _ in range(3)] == [
+        "帮我检查工作区", "TEST RESULT", "任务完成。",
+    ]
+    speech, end = app.tts.synthesized
+    assert speech.text == "任务完成。" and end == EOS
+
+
+def test_disconnecting_voice_call_cancels_in_flight_sandbox_turn(runtime, monkeypatch):
+    app = _build_test_app(generating=False, tts_running=True)
+    app._closed = False
+    calls = []
+
+    def stream(user, run_id, *, stopped):
+        assert not stopped()
+        app._closed = True
+        assert stopped()
+        return iter(())
+
+    monkeypatch.setattr(runtime, "start", lambda req: {"id": "run-voice"})
+    monkeypatch.setattr(runtime, "stream", stream)
+    monkeypatch.setattr(runtime, "cancel", lambda user, run_id: calls.append((user, run_id)))
+    req = AppRequestMessage(user_id="u", session_id="s")
+    assert list(app._sandbox_chunks(req, 0)) == []
+    assert calls == [("u", "run-voice")]
 
 
 def test_generate_only_synthesizes_text_final_chunks(monkeypatch) -> None:

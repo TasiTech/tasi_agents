@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { formatMcpStartup, mcpIssueText, mcpServiceRows, mcpTlsOptions, parseMcpConfig, parseMcpPairs, parseMcpStartup, parseMcpStartupUpdate } from "../src/utils/mcpConfig";
+import { formatMcpStartup, mcpIssueText, mcpServiceRows, mcpTlsOptions, parseMcpConfig, parseMcpPairs, parseMcpStartup, parseMcpStartupUpdate, savedMcpStartup, validateMcpServers } from "../src/utils/mcpConfig";
 
 const tr = (en: string) => en;
 
@@ -73,10 +73,20 @@ describe("MCP service configuration", () => {
   });
 
   it("keeps saved arguments when a startup command still contains the displayed mask", () => {
+    expect(savedMcpStartup({ command: "python", args_configured: true })).toBe("python ****");
     expect(parseMcpStartupUpdate("python3 ****", true, tr)).toEqual({ command: "python3", args: [] });
     expect(parseMcpStartupUpdate("python3 --mode stdio", true, tr)).toEqual({ command: "python3", args: ["--mode", "stdio"] });
     expect(() => parseMcpStartupUpdate("python3 --mode ****", true, tr)).toThrow("complete startup arguments");
     expect(() => parseMcpStartupUpdate("python3 --token=****", true, tr)).toThrow("complete startup arguments");
+  });
+
+  it("can edit a saved HTTPS connection with a hidden URL and certificate", () => {
+    const saved = {
+      type: "streamable-http", url: "", url_configured: true, ssl_verify: "custom", ca_cert_configured: true,
+      headers: { Authorization: "Bearer replacement" },
+    };
+    expect(validateMcpServers({ remote: saved }, tr, true)).toEqual({ remote: saved });
+    expect(() => validateMcpServers({ remote: saved }, tr)).toThrow();
   });
 
   it("imports a complete file containing multiple MCP services", () => {

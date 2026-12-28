@@ -6,11 +6,12 @@ import { normalizeMarkdownForRender, renderMarkdownToHtml } from "../utils/markd
 import ListPagination, { useListPagination } from "../components/ListPagination";
 import WebPublishButton from "../components/WebPublishButton";
 import AgentCatalogPanel from "../components/AgentCatalogPanel";
-import McpOAuthPanel from "../components/McpOAuthPanel";
+import McpOAuthControls from "../components/McpOAuthControls";
 import type { McpConnection } from "../api/collabTypes";
 import McpConnectionForm from "../components/McpConnectionForm";
-import McpTlsFields from "../components/McpTlsFields";
-import { formatMcpStartup, MCP_SECRET_MASK, mcpIssueText, mcpSaveError, mcpServiceRows, mcpTlsOptions, parseMcpStartupUpdate, type McpServers } from "../utils/mcpConfig";
+import {
+  MCP_SECRET_MASK, mcpIssueText, mcpSaveError, mcpServiceRows, savedMcpStartup, type McpClearField, type McpServers,
+} from "../utils/mcpConfig";
 import type { TranslateFn } from "../types";
 
 interface AgentsPageProps {
@@ -23,12 +24,12 @@ interface AgentsPageProps {
 
 type TabKey = "agents" | "mcps" | "skills";
 
-function UnavailableReason({ service, catalog, tr }: {
-  service?: string; catalog: ToolCatalog | null; tr: TranslateFn;
+function UnavailableReason({ service, catalog, issue, tr }: {
+  service?: string; catalog: ToolCatalog | null; issue?: string; tr: TranslateFn;
 }) {
   const code = catalog?.mcp_disabled ? "disabled"
-    : service ? catalog?.mcp_issues?.[service] : "missing";
-  const reason = catalog ? mcpIssueText(code, tr) : tr("Could not load the tool catalog. Refresh the page.", "暂时无法加载工具清单，请刷新页面。");
+    : issue || (service ? catalog?.mcp_issues?.[service] : "missing");
+  const reason = catalog || issue ? mcpIssueText(code, tr) : tr("Could not load the tool catalog. Refresh the page.", "暂时无法加载工具清单，请刷新页面。");
   return (
     <Popover trigger="click" placement="top" title={tr("Why is this unavailable?", "不可用原因")}
       content={<div className="mcp-issue-detail">{reason}</div>}>
@@ -381,34 +382,6 @@ function argsFromText(value: string): string[] {
     .filter(Boolean);
 }
 
-function envTextFromConfig(value: unknown): string {
-  const record = asRecord(value);
-  return Object.entries(record)
-    .map(([key, item]) => `${key}=${String(item ?? "")}`)
-    .join("\n");
-}
-
-function envFromText(value: string): Record<string, string> {
-  const env: Record<string, string> = {};
-  value.split(/\r?\n/).forEach((line) => {
-    const trimmed = line.trim();
-    if (!trimmed) {
-      return;
-    }
-    const separatorIndex = trimmed.indexOf("=");
-    if (separatorIndex < 0) {
-      env[trimmed] = "";
-      return;
-    }
-    const key = trimmed.slice(0, separatorIndex).trim();
-    if (!key) {
-      return;
-    }
-    env[key] = trimmed.slice(separatorIndex + 1);
-  });
-  return env;
-}
-
 function agentCardTitle(name: string, config: Record<string, unknown>): string {
   return String(config.name || name).trim() || name;
 }
@@ -471,6 +444,7 @@ export default function AgentsPage({ api, userId, fixedTab, tr, onOpenAgent }: A
   const [toolCatalogError, setToolCatalogError] = useState(false);
   const toolRequest = useRef(0);
   const [refreshingTools, setRefreshingTools] = useState(false);
+  const [discoveringMcps, setDiscoveringMcps] = useState(false);
   const toolTable = useRef<HTMLDivElement>(null);
   const [rootToolSelection, setRootToolSelection] = useState<string[] | null>(null);
   const [rootSkills, setRootSkills] = useState<string[]>([]);
@@ -489,12 +463,15 @@ export default function AgentsPage({ api, userId, fixedTab, tr, onOpenAgent }: A
   const [kbIds, setKbIds] = useState<string[]>([]);
 
   const [mcpMap, setMcpMap] = useState<Record<string, unknown>>({});
+  const [mcpListState, setMcpListState] = useState<"loading" | "ready" | "error">("loading");
   const [mcpExamples, setMcpExamples] = useState<ManagedMcpConnection[]>([]);
-  const [mcpStartupDrafts, setMcpStartupDrafts] = useState<Record<string, string>>({});
-  const [mcpTlsDrafts, setMcpTlsDrafts] = useState<McpServers>({});
+  const [editingMcp, setEditingMcp] = useState<{ name: string; config: Record<string, unknown>; exampleArgs?: string[] } | null>(null);
   const [oauthConnections, setOauthConnections] = useState<McpConnection[]>([]);
+  const [oauthLoadError, setOauthLoadError] = useState(false);
 
   const [skills, setSkills] = useState<string[]>([]);
+  const [skillListState, setSkillListState] = useState<"loading" | "ready" | "error">("loading");
+  const skillRequest = useRef(0);
   const [skillDetails, setSkillDetails] = useState<Record<string, Record<string, unknown>>>({});
   const [selectedSkill, setSelectedSkill] = useState("");
   const [skillUploadFiles, setSkillUploadFiles] = useState<File[]>([]);
@@ -526,53 +503,79 @@ export default function AgentsPage({ api, userId, fixedTab, tr, onOpenAgent }: A
     }
   }, [api, userId]);
 
-  const refreshSkills = useCallback(async () => {
+  const refreshSkills = useCallback(async (refresh = false) => {
+    const request = ++skillRequest.current;
+    setSkillListState("loading");
     try {
-      const result = await api.getSkills(userId);
+      const result = await api.getSkills(userId, refresh);
+      if (request !== skillRequest.current) return;
+      if (result.result_code !== 0) {
+        setSkillListState("error");
+        return;
+      }
       setSkills(result.skills || []);
       setSkillDetails(result.skill_details || {});
       setSelectedSkill((prev) => ((result.skills || []).includes(prev) ? prev : (result.skills || [""])[0] || ""));
+      setSkillListState("ready");
     } catch {
-      setSkills([]);
-      setSkillDetails({});
-      setSelectedSkill("");
+      if (request === skillRequest.current) setSkillListState("error");
     }
   }, [api, userId]);
 
   const refreshTools = useCallback(async () => {
     const request = ++toolRequest.current;
+    const isCurrent = () => request === toolRequest.current;
     setRefreshingTools(true);
-    const [catalog, connections, oauth] = await Promise.allSettled([
-      api.getTools(userId), api.getMcps(userId), api.mcpConnections(),
+    setMcpListState(previous => previous === "error" ? "loading" : previous);
+    await Promise.all([
+      api.getMcps(userId).then(saved => {
+        if (!isCurrent()) return;
+        if (saved.result_code !== 0) {
+          setMcpListState("error");
+          return;
+        }
+        setMcpMap(saved.mcp_configs || {});
+        setMcpExamples(saved.managed_connections || []);
+        setMcpListState("ready");
+      }, () => {
+        if (isCurrent()) setMcpListState("error");
+      }),
+      api.getTools(userId).then(catalog => {
+        if (!isCurrent()) return;
+        setToolCatalog(catalog);
+        setToolCatalogError(false);
+      }, () => {
+        if (isCurrent()) setToolCatalogError(true);
+      }),
+      api.mcpConnections().then(oauth => {
+        if (!isCurrent()) return;
+        setOauthConnections(oauth.connections || []);
+        setOauthLoadError(false);
+      }, () => {
+        if (isCurrent()) setOauthLoadError(true);
+      }),
     ]);
-    if (request !== toolRequest.current) return;
-    setRefreshingTools(false);
-    setToolCatalogError(catalog.status === "rejected" || connections.status === "rejected");
-    setToolCatalog(catalog.status === "fulfilled" ? catalog.value : null);
-    const saved = connections.status === "fulfilled" ? connections.value : null;
-    setMcpMap(saved?.mcp_configs || {});
-    setMcpExamples(saved?.managed_connections || []);
-    setMcpStartupDrafts({});
-    setMcpTlsDrafts({});
-    setOauthConnections(oauth.status === "fulfilled" ? oauth.value.connections || [] : []);
+    if (isCurrent()) setRefreshingTools(false);
   }, [api, userId]);
 
   const refreshAll = useCallback(async () => {
     setError("");
     setNotice("");
-    const requests = [refreshAgents(), refreshKbs(), refreshSkills()];
-    if (activeTab === "mcps") requests.push(refreshTools());
-    await Promise.allSettled(requests);
+    if (activeTab === "mcps") await refreshTools();
+    else if (activeTab === "skills") await refreshSkills();
+    else await Promise.allSettled([refreshAgents(), refreshKbs(), refreshSkills()]);
   }, [activeTab, refreshAgents, refreshKbs, refreshSkills, refreshTools]);
 
   useEffect(() => {
     void refreshAll();
+    return () => { toolRequest.current++; };
   }, [refreshAll]);
 
   useEffect(() => {
-    if (activeTab !== "agents" || agentEditorMode === "list" || selectedAgentSlot !== "root") return;
+    const editingRoot = activeTab === "agents" && agentEditorMode !== "list" && selectedAgentSlot === "root";
+    if (activeTab !== "mcps" && !editingRoot) return;
     const reload = () => { void refreshTools(); };
-    reload();
+    if (editingRoot) reload();
     window.addEventListener("focus", reload);
     return () => window.removeEventListener("focus", reload);
   }, [activeTab, agentEditorMode, selectedAgentSlot, refreshTools]);
@@ -867,19 +870,18 @@ export default function AgentsPage({ api, userId, fixedTab, tr, onOpenAgent }: A
 
   const discoverMcps = async () => {
     setError("");
-    setRefreshingTools(true);
+    setDiscoveringMcps(true);
     try {
       const result = await api.discoverMcps(userId);
       if (result.result_code !== 0) throw new Error();
-      const catalog = await api.getTools(userId);
-      setToolCatalog(catalog);
+      await refreshTools();
       if (result.result_message === "MCP discovery unavailable") {
         setError(tr("Tool discovery could not finish. Click Unavailable for details.", "工具发现未完成，点击「不可用」查看原因。"));
       }
     } catch {
       setError(tr("Could not discover MCP tools.", "无法发现 MCP 工具，请检查服务和沙箱状态。"));
     } finally {
-      setRefreshingTools(false);
+      setDiscoveringMcps(false);
     }
   };
 
@@ -891,13 +893,13 @@ export default function AgentsPage({ api, userId, fixedTab, tr, onOpenAgent }: A
     if (current.result_code !== 0) throw new Error(unavailable);
     const names = Object.keys(additions);
     const servers = mcpServersFromConfig(current.mcp_configs || {});
-    const reserved = names.find(name => oauthConnections.some(connection => connection.name === name));
-    if (reserved) {
-      throw new Error(tr(`${reserved} already exists as a managed service.`, `${reserved} 已是系统管理的 MCP 服务，无需重复添加。`));
-    }
     const duplicate = names.find(name => Object.prototype.hasOwnProperty.call(servers, name));
     if (duplicate) {
       throw new Error(tr(`MCP service ${duplicate} already exists.`, `MCP 服务 ${duplicate} 已存在。`));
+    }
+    const reserved = names.find(name => oauthConnections.some(connection => connection.name === name));
+    if (reserved) {
+      throw new Error(tr(`${reserved} already exists as a managed service.`, `${reserved} 已是系统管理的 MCP 服务，无需重复添加。`));
     }
     try {
       const result = await api.updateMcpConfigs(userId, withMcpServers(current.mcp_configs || {}, { ...servers, ...additions }));
@@ -909,34 +911,18 @@ export default function AgentsPage({ api, userId, fixedTab, tr, onOpenAgent }: A
     await refreshTools();
   };
 
-  const saveMcp = async (name: string, config: Record<string, unknown>): Promise<void> => {
-    if (!name) {
-      return;
-    }
-    const servers = mcpServersFromConfig(mcpMap);
+  const saveMcp = async (name: string, config: Record<string, unknown>, clearFields: McpClearField[]): Promise<void> => {
     setError("");
-    let tls: Record<string, string> = {};
-    if (Object.prototype.hasOwnProperty.call(mcpTlsDrafts, name)) {
-      try {
-        tls = mcpTlsOptions({ ...config, ...mcpTlsDrafts[name] }, tr, true);
-      } catch (cause) {
-        setError(cause instanceof Error ? cause.message : tr("Invalid SSL settings.", "SSL 证书配置有误。"));
-        return;
-      }
-    }
+    setNotice("");
     try {
-      const startup = Object.prototype.hasOwnProperty.call(mcpStartupDrafts, name)
-        ? parseMcpStartupUpdate(mcpStartupDrafts[name], config.args_configured === true, tr)
-        : {};
-      const result = await api.updateMcpConfigs(userId, withMcpServers(mcpMap, { ...servers, [name]: { ...config, ...startup, ...tls } }));
-      if (result.result_code !== 0) {
-        throw new Error(result.result_message || "保存失败");
-      }
-      setNotice(`已保存 MCP: ${name}`);
-      await refreshTools();
-    } catch (e) {
-      setError(mcpSaveError(e, tr("Could not save the MCP service.", "保存 MCP 服务失败，请检查配置。"), tr));
+      const result = await api.updateMcpService(userId, name, config, clearFields);
+      if (result.result_code !== 0) throw new Error();
+    } catch (cause) {
+      throw new Error(mcpSaveError(cause, tr("Could not save the MCP service.", "保存 MCP 服务失败，请检查配置。"), tr));
     }
+    setNotice(tr(`Saved MCP ${name}.`, `已保存 MCP 服务 ${name}。`));
+    await refreshTools();
+    setEditingMcp(null);
   };
 
   const removeMcp = async (name: string): Promise<void> => {
@@ -972,7 +958,7 @@ export default function AgentsPage({ api, userId, fixedTab, tr, onOpenAgent }: A
       }
       setNotice(`已上传技能: ${(result.uploaded_skills || []).join(", ")}`);
       setSkillUploadFiles([]);
-      await refreshSkills();
+      await refreshSkills(true);
       setSkillPanel("installed");
     } catch (e) {
       setError(String(e));
@@ -999,7 +985,7 @@ export default function AgentsPage({ api, userId, fixedTab, tr, onOpenAgent }: A
         throw new Error(result.result_message || "删除失败");
       }
       setNotice(`已删除 Skill: ${skillName}`);
-      await refreshSkills();
+      await refreshSkills(true);
       setSkillPanel("installed");
     } catch (e) {
       setError(String(e));
@@ -1096,22 +1082,15 @@ export default function AgentsPage({ api, userId, fixedTab, tr, onOpenAgent }: A
   const skillUploadInfo = skillUploadFiles.length
     ? tr(`${skillUploadFiles.length} package(s) selected`, `已选择 ${skillUploadFiles.length} 个技能包`)
     : tr("No package selected", "未选择技能包");
-  const mcpRows = useMemo(() => Object.entries(mcpServers).sort(([a], [b]) => a.localeCompare(b)), [mcpServers]);
+  const mcpRows = useMemo(() => {
+    const configs = new Map(Object.entries(mcpServers));
+    const accounts = new Map(oauthConnections.map(connection => [connection.name, connection]));
+    const names = [...new Set([...configs.keys(), ...accounts.keys()])].sort((a, b) => a.localeCompare(b));
+    return names.map(name => ({ name, config: configs.get(name), oauth: accounts.get(name) }));
+  }, [mcpServers, oauthConnections]);
   const agentPagination = useListPagination(agentCards, userId);
   const skillPagination = useListPagination(filteredSkills, JSON.stringify([userId, skillQuery]));
   const mcpPagination = useListPagination(mcpRows, userId);
-  const updateMcpServer = useCallback((name: string, patch: Record<string, unknown>) => {
-    setMcpMap((prev) => {
-      const servers = mcpServersFromConfig(prev);
-      return withMcpServers(prev, {
-        ...servers,
-        [name]: {
-          ...(servers[name] || {}),
-          ...patch,
-        },
-      });
-    });
-  }, []);
   const selectedRootToolSet = useMemo(() => new Set(rootTools), [rootTools]);
   const selectedRootSkillSet = useMemo(() => new Set(rootSkills), [rootSkills]);
   const rootSkillsAllSelected = useMemo(
@@ -1142,8 +1121,8 @@ export default function AgentsPage({ api, userId, fixedTab, tr, onOpenAgent }: A
           <div className="tab-header">
             <button onClick={() => void refreshAll()}>{tr("Refresh All", "全部刷新")}</button>
             {activeTab === "mcps" && mcpRows.length > 0 && (
-              <button disabled={refreshingTools} onClick={() => void discoverMcps()}>
-                {refreshingTools ? tr("Discovering…", "发现中…") : tr("Discover tools", "重新发现工具")}
+              <button disabled={discoveringMcps} onClick={() => void discoverMcps()}>
+                {discoveringMcps ? tr("Discovering…", "发现中…") : tr("Discover tools", "重新发现工具")}
               </button>
             )}
           </div>
@@ -1675,8 +1654,18 @@ export default function AgentsPage({ api, userId, fixedTab, tr, onOpenAgent }: A
 
       {activeTab === "mcps" && (
         <div className="mcp-config-page">
-          <McpOAuthPanel api={api} tr={tr} />
           <McpConnectionForm key={userId} examples={mcpExamples} onAdd={createMcps} tr={tr} />
+          {mcpListState === "error" && <div className="tool-empty" role="alert">
+            {tr("Could not load saved MCP services. Refresh to retry.", "已保存的 MCP 配置加载失败，请刷新重试。")}
+          </div>}
+          {oauthLoadError && <div className="tool-empty" role="alert">
+            {tr("Could not load OAuth connections. Refresh to retry.", "OAuth 授权状态加载失败，请刷新重试。")}
+          </div>}
+          {editingMcp && <McpConnectionForm tr={tr} edit={{
+            ...editingMcp,
+            onSave: (config, clearFields) => saveMcp(editingMcp.name, config, clearFields),
+            onCancel: () => setEditingMcp(null),
+          }} />}
 
           {mcpRows.length ? (
             <div className="mcp-table-wrap">
@@ -1686,68 +1675,49 @@ export default function AgentsPage({ api, userId, fixedTab, tr, onOpenAgent }: A
                     <th>{tr("Name", "名称")}</th>
                     <th>{tr("Transport", "传输方式")}</th>
                     <th>{tr("Connection", "连接配置")}</th>
+                    <th className="mcp-authorization-column">{tr("OAuth authorization", "OAuth 授权")}</th>
                     <th>{tr("Discovered tools", "已发现的工具")}</th>
                     <th>{tr("Action", "操作")}</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {mcpPagination.items.map(([name, config]) => {
-                    const url = typeof config.url === "string" ? config.url : undefined;
-                    const tls = { ...config, ...mcpTlsDrafts[name] };
-                    const discovered = mcpServices.get(`mcps.${name}`)?.tools || [];
+                  {mcpPagination.items.map(({ name, config, oauth }) => {
+                    const url = typeof config?.url === "string" ? config.url : oauth?.url;
+                    const service = mcpServices.get(`mcps.${name}`);
+                    const discovered = service?.tools.length
+                      ? service.tools.map(tool => ({ name: tool.name, label: tool.mcp_tool, description: tool.description }))
+                      : (oauth?.tools ?? []).map(name => ({ name, label: name, description: undefined }));
                     const savedExample = mcpExamples.find(example => example.name === name && example.matches_saved_config);
-                    const visibleArgs = savedExample?.transport === "stdio" ? savedExample.args
-                      : Array.isArray(config.args) ? config.args.map(String) : [];
-                    const maskedArgs = config.args_configured === true && visibleArgs.length === 0;
+                    const exampleArgs = savedExample?.transport === "stdio" ? savedExample.args : undefined;
                     return <tr key={name}>
-                      <td><code>{name}</code></td>
-                      <td>{url === undefined ? "stdio" : config.type === "streamable-http" ? "Streamable HTTP" : "SSE"}</td>
+                      <td><code>{config ? name : oauth?.label || name}</code></td>
+                      <td>{service?.transport || "Streamable HTTP"}</td>
                       <td>
-                        {url !== undefined ? <>
-                          <input aria-label={tr("URL", "连接地址")} value={url}
-                            placeholder={config.url_configured === true ? MCP_SECRET_MASK : undefined}
-                            onChange={(e) => updateMcpServer(name, { url: e.target.value })} />
-                          {config.headers_configured === true && <small className="mcp-saved-headers">
-                            {tr("Request headers", "请求头")} <code>{MCP_SECRET_MASK}</code>
-                          </small>}
-                          {(!/^http:\/\//i.test(url) || tls.ssl_verify === "custom" || tls.ssl_verify === "insecure") &&
-                            <McpTlsFields value={tls} tr={tr} disabled={refreshingTools}
-                              onChange={next => {
-                                setError("");
-                                setMcpTlsDrafts(prev => ({ ...prev, [name]: next }));
-                              }} />}
-                        </> : <div className="mcp-stdio-fields">
-                          <label>{tr("Startup command", "启动命令")}
-                            <input value={Object.prototype.hasOwnProperty.call(mcpStartupDrafts, name)
-                              ? mcpStartupDrafts[name]
-                              : formatMcpStartup(String(config.command || ""), maskedArgs ? [MCP_SECRET_MASK] : visibleArgs)}
-                              onChange={(e) => {
-                                const value = e.target.value;
-                                setMcpStartupDrafts(previous => ({ ...previous, [name]: value }));
-                              }} />
-                            {maskedArgs && <small>
-                              {tr("Replace **** with the complete new arguments to update them.", "将 **** 替换为完整的新参数即可更新。")}
-                            </small>}
-                          </label>
-                          <label>{tr("Env", "环境变量")}<textarea rows={3} value={envTextFromConfig(config.env)}
-                            placeholder={config.env_configured === true ? MCP_SECRET_MASK : undefined}
-                            onChange={(e) => updateMcpServer(name, { env: envFromText(e.target.value) })} /></label>
-                        </div>}
+                        <code>{url === undefined && config ? savedMcpStartup(config, exampleArgs) : url || MCP_SECRET_MASK}</code>
+                        {config?.headers_configured === true && <small className="mcp-saved-headers">
+                          {tr("Request headers", "请求头")} <code>{MCP_SECRET_MASK}</code>
+                        </small>}
                       </td>
+                      <td>{oauth ? <McpOAuthControls api={api} tr={tr} connection={oauth} refresh={refreshTools} /> : "—"}</td>
                       <td>
-                        {discovered.length ? discovered.map(tool => <div key={tool.name}><code title={tool.description}>{tool.mcp_tool}</code></div>)
-                          : <UnavailableReason service={name} catalog={toolCatalog} tr={tr} />}
+                        {discovered.length ? <ul className="mcp-discovered-tools" tabIndex={0}
+                          aria-label={tr("Discovered tools", "已发现的工具")}>
+                          {discovered.map(tool => <li key={tool.name}><code title={tool.description}>{tool.label}</code></li>)}
+                        </ul> : refreshingTools && !toolCatalog ? tr("Loading tools…", "正在加载工具…")
+                          : <UnavailableReason service={name} catalog={toolCatalog} issue={oauth?.issue} tr={tr} />}
                       </td>
-                      <td><div className="mcp-row-actions">
-                        <button className="btn-primary" onClick={() => void saveMcp(name, config)}>{tr("Save", "保存")}</button>
+                      <td>{config && <div className="mcp-row-actions">
+                        <button onClick={() => setEditingMcp({ name, config, exampleArgs })}>{tr("Edit", "编辑")}</button>
                         <button className="btn-danger" onClick={() => void removeMcp(name)}>{tr("Delete", "删除")}</button>
-                      </div></td>
+                      </div>}</td>
                     </tr>;
                   })}
                 </tbody>
               </table>
             </div>
-          ) : (
+          ) : mcpListState === "loading" || (mcpListState === "ready" && refreshingTools) ? (
+            <div className="tool-empty" role="status">{tr("Loading MCP services…", "正在加载 MCP 服务…")}</div>
+          ) : mcpListState === "ready" && !oauthLoadError && (
             <div className="tool-empty">{tr("No MCP configs yet.", "暂无 MCP 配置。")}</div>
           )}
           <ListPagination {...mcpPagination} tr={tr} />
@@ -1776,11 +1746,15 @@ export default function AgentsPage({ api, userId, fixedTab, tr, onOpenAgent }: A
             </button>
           </div>
 
-          <div className="skills-summary">
+          {skillListState === "error" && <div className="tool-empty" role="status">
+            {tr("Could not load skills.", "技能列表暂时无法加载。")}
+            <button type="button" onClick={() => void refreshSkills()}>{tr("Retry", "重试")}</button>
+          </div>}
+          {(skillListState === "ready" || skills.length > 0) && <div className="skills-summary">
             <span className="soft-badge">{tr("Installed", "已安装")}: {skills.length}</span>
             <span className="soft-badge">{tr("Workspace", "工作区")}: {skills.filter((name) => skillDetails[name]?.source === "workspace").length}</span>
             <span className="soft-badge">{tr("Built-in", "内置")}: {skills.filter((name) => skillDetails[name]?.source === "builtin").length}</span>
-          </div>
+          </div>}
 
           {skillPanel === "installed" && (
             <div className="skills-layout">
@@ -1853,7 +1827,10 @@ export default function AgentsPage({ api, userId, fixedTab, tr, onOpenAgent }: A
                       </article>
                     );
                   })}
-                  {!filteredSkills.length && <div className="tool-empty">{tr("No skills matched.", "没有匹配的技能。")}</div>}
+                  {skillListState === "loading" && !skills.length && <div className="tool-empty" role="status">
+                    {tr("Loading skills…", "正在加载技能…")}
+                  </div>}
+                  {skillListState === "ready" && !filteredSkills.length && <div className="tool-empty">{tr("No skills matched.", "没有匹配的技能。")}</div>}
                 </div>
                 <ListPagination {...skillPagination} tr={tr} />
               </section>

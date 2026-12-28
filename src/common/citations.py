@@ -7,7 +7,10 @@ from urllib.parse import urlencode
 
 Citation = Dict[str, Any]
 
-_CITATION_MARK_RE = re.compile(r"\[\^?([A-Za-z0-9_.:-]+)\]")
+_CITATION_TEXT_RE = re.compile(
+    r"(?ms)^[ \t]*```[^\n]*\n.*?(?:^[ \t]*```[^\n]*|\Z)|`[^`\n]*`|"
+    r"\[[^\]\n]+\]\([^\n)]*\)|(?P<marker>\[\^?(?P<id>[A-Za-z0-9_.:-]+)\])"
+)
 _SENTENCE_BOUNDARY_RE = re.compile(r"[\u3002\uff01\uff1f.!?\n]")
 _TRAILING_CITATION_MARKS_RE = re.compile(r"(?:\s*\[\^?[A-Za-z0-9_.:-]+\]\s*)+$")
 _RAW_CITATION_PAYLOAD_START_RES = (
@@ -41,13 +44,6 @@ _RAW_CITATION_PAYLOAD_PREFIX_TARGETS = tuple(
 
 def _clean_text(value: Any) -> str:
     return re.sub(r"\s+", " ", str(value or "")).strip()
-
-
-def _truncate(value: Any, limit: int = 1200) -> str:
-    text = _clean_text(value)
-    if len(text) <= limit:
-        return text
-    return text[: limit - 1].rstrip() + "..."
 
 
 def _stable_id(prefix: str, index: int, seed: Any = "") -> str:
@@ -110,7 +106,8 @@ def citation_prompt_instructions() -> str:
     return (
         "When using retrieved or tool-provided context, cite the exact source with its citation id "
         "in the form [^cite_1_93d182c9] immediately after the supported claim. Copy the full "
-        "Citation ID exactly as shown in the context, including any hash suffix; do not shorten "
+        "Citation ID exactly as shown in the context, including any hash suffix; cite only claims "
+        "that the corresponding passage or image directly supports. Do not shorten "
         "it to [^cite_1]. Use only citation ids that appear in the provided context. Do not invent citations. Do not output citation JSON, "
         "reference lists, source metadata, or the raw tool citations array in the assistant text; "
         "the application sends citation details separately."
@@ -239,7 +236,7 @@ def citations_from_kb_references(reference_list: Iterable[Dict[str, Any]], *, pr
         for key in ("url", "render_url", "download_url", "filename", "doc_name", "path", "source_path"):
             if item.get(key) and not metadata.get(key):
                 metadata[key] = item[key]
-        content = _truncate(item.get("content") or item.get("text") or item.get("snippet") or "")
+        content = str(item.get("content") or item.get("text") or item.get("snippet") or "").strip()[:1200].rstrip()
         if not content:
             continue
         title = (
@@ -272,7 +269,8 @@ def citations_from_kb_references(reference_list: Iterable[Dict[str, Any]], *, pr
         score = item.get("score") or item.get("similarity") or metadata.get("score")
         if score is not None and metadata.get("score") is None:
             metadata["score"] = score
-        seed = "|".join([str(doc_id), str(chunk_id), str(title), content[:160]])
+        seed = "|".join(map(str, (doc_id, chunk_id, title, metadata.get("source_path", ""),
+                                  metadata.get("start_line", ""), content)))
         citation_id = _stable_id(prefix, index, seed)
         citations.append(
             compact_citation_metadata_duplicates(
@@ -296,6 +294,8 @@ def format_kb_context(reference_list: Iterable[Dict[str, Any]], citations: Itera
 
     sections: List[str] = []
     for citation in citation_list:
+        if citation.get("type") == "image_attachment" and not citation.get("content"):
+            continue  # The ID is shown next to the actual image in the model input.
         metadata = citation.get("metadata") if isinstance(citation.get("metadata"), dict) else {}
         header_parts = [citation_title(citation)]
         chapter_name = _metadata_text(metadata, "chaptername", "chapter_name")
@@ -309,39 +309,73 @@ def format_kb_context(reference_list: Iterable[Dict[str, Any]], citations: Itera
     return "\n\n".join(sections) if sections else "No relevant knowledge base content was retrieved."
 
 
+def _source_passages(text: str) -> Iterable[str]:
+    while text:
+        end = len(text)
+        if end > 1200:
+            boundary = text.rfind("\n", 600, 1200)
+            end = boundary + 1 if boundary >= 0 else 1200
+        passage, text = text[:end].strip(), text[end:]
+        if passage:
+            yield passage
+
+
 def citations_from_session_context(history: Optional[Iterable[Dict[str, Any]]]) -> List[Citation]:
-    citations: List[Citation] = []
+    sources: Dict[str, tuple[str, Dict[str, Any], str]] = {}
     for record in history or []:
-        if not isinstance(record, dict):
+        if not isinstance(record, dict) or (record.get("type") or record.get("record_type")) != "session_context":
             continue
-        record_type = str(record.get("type") or record.get("record_type") or "").strip()
         extra = record.get("extra") if isinstance(record.get("extra"), dict) else {}
-        attachments = extra.get("attachments") if isinstance(extra, dict) else []
-        if record_type != "session_context" and not attachments:
-            continue
-        for attachment in attachments or []:
+        excerpts = extra.get("source_excerpts")
+        for attachment in extra.get("attachments") or []:
             if not isinstance(attachment, dict):
                 continue
-            filename = _clean_text(attachment.get("filename") or attachment.get("name") or "attachment")
+            filename = str(attachment.get("filename") or attachment.get("name") or "attachment")
             doc_id = str(attachment.get("doc_id") or attachment.get("docId") or "")
+            if not doc_id:
+                continue
             kind = "image_attachment" if attachment.get("kind") == "image" else "session_document"
-            citation_id = _stable_id("session", len(citations) + 1, doc_id or filename)
+            passage = ""
+            if kind == "session_document":
+                text = str(record.get("text") or "")
+                if isinstance(excerpts, dict):
+                    excerpt = excerpts.get(doc_id)
+                    if isinstance(excerpt, dict):
+                        start, end = excerpt.get("start"), excerpt.get("end")
+                        if type(start) is int and type(end) is int and 0 <= start < end <= len(text):
+                            passage = text[start:end]
+                    elif isinstance(excerpt, str):
+                        passage = excerpt
+                else:
+                    # Older bindings recorded sections followed by their exact staged path.
+                    from src.agent.sandbox.files import attachment_path
+
+                    marker = "\nSandbox relative file path (automatically imported when sandbox execution is enabled): "
+                    suffix = "\n```" + marker + attachment_path(doc_id, filename)
+                    header = f"\n### {filename}\n```markdown\n"
+                    before, found, _ = text.partition(suffix)
+                    if found and header in before:
+                        passage = before.rsplit(header, 1)[1]
+                        if marker in passage or passage.startswith(
+                            ("(PDF text extraction failed:", "(No extractable PDF text", "Unsupported attachment type",
+                             "Legacy Office file")
+                        ):
+                            passage = ""
+                        passage = passage.removesuffix("\n<!-- truncated -->").rstrip()
+                if not passage:
+                    continue
             metadata = dict(attachment)
             metadata.setdefault("filename", filename)
-            if doc_id:
-                metadata.setdefault("doc_id", doc_id)
-            citations.append(
-                compact_citation_metadata_duplicates(
-                    {
-                        "id": citation_id,
-                        "index": len(citations) + 1,
-                        "type": kind,
-                        "content": _truncate(record.get("text") or record.get("content") or filename, 800),
-                        "source_highlight": _truncate(record.get("text") or record.get("content") or filename, 800),
-                        "metadata": metadata,
-                    }
-                )
-            )
+            metadata.update(doc_id=doc_id, source_excerpt_verified=bool(passage))
+            sources[doc_id] = (kind, metadata, passage)
+
+    citations = []
+    for doc_id, (kind, metadata, passage) in sources.items():
+        for part, text in enumerate(_source_passages(passage) if passage else ("",)):
+            index = len(citations) + 1
+            seed = f"{doc_id}:{part}" if part else doc_id
+            citations.append({"id": _stable_id("session", index, seed), "index": index, "type": kind,
+                              "content": text, "source_highlight": text, "metadata": metadata})
     return citations
 
 
@@ -367,17 +401,17 @@ def _coerce_json(value: Any) -> Any:
 def _citation_from_web_item(item: Dict[str, Any], index: int) -> Optional[Citation]:
     url = _clean_text(item.get("url") or item.get("link") or item.get("href") or item.get("source_url"))
     title = _clean_text(item.get("title") or item.get("name") or url or f"Web page {index}")
-    content = _truncate(item.get("content") or item.get("text") or item.get("snippet") or item.get("summary") or "")
+    content = str(item.get("content") or item.get("text") or item.get("snippet") or item.get("summary") or "").strip()[:1200].rstrip()
     if not re.match(r"^https?://", url, re.IGNORECASE):
         return None
-    citation_id = _stable_id("web", index, url or f"{title}|{content[:160]}")
+    citation_id = _stable_id("web", index, f"{url}|{content}")
     return compact_citation_metadata_duplicates(
         {
             "id": citation_id,
             "index": index,
             "type": "webpage",
             "content": content or title,
-            "source_highlight": content or title,
+            "source_highlight": content,
             "metadata": dict(item),
         }
     )
@@ -453,13 +487,17 @@ def extract_citations_from_tool_content(
             if isinstance(child, (dict, list, str)):
                 visit(child, depth + 1)
 
-    visit(content)
     if tool_name == "read_file" and args.get("path") and str(content or "").strip():
         path = str(args["path"])
         filename = path.replace("\\", "/").rsplit("/", 1)[-1]
-        citations.extend(citations_from_kb_references([{"content": str(content), "metadata": {"filename": filename, "source_path": path}}], prefix="file"))
-        citations[-1]["type"] = "document"
-    elif not citations and args.get("url") and re.search(r"fetch|browse|search|web|crawl|navigate", tool_name, re.IGNORECASE):
+        passage = re.sub(r"\n\[More available\. Read from start_line=\d+\.\]\s*$", "", str(content))
+        metadata = {"filename": filename, "source_path": path, "start_line": args.get("start_line", 1)}
+        citations = citations_from_kb_references([{"content": passage, "metadata": metadata}], prefix="file")
+        for citation in citations:
+            citation["type"] = "document"
+    else:
+        visit(content)
+    if not citations and args.get("url") and re.search(r"fetch|browse|search|web|crawl|navigate", tool_name, re.IGNORECASE):
         citation = _citation_from_web_item({"url": args["url"], "content": str(content or "")}, 1)
         if citation:
             citations.append(citation)
@@ -494,20 +532,16 @@ def _citation_marker_aliases(citation: Citation) -> set[str]:
     citation_id = str(citation.get("id") or "").strip()
     if citation_id:
         aliases.add(citation_id)
-        match = re.match(r"^(cite_\d+)(?:[_.:-].*)?$", citation_id)
+        match = re.match(r"^((?:cite|session|doc|file|web)_\d+)(?:[_.:-].*)?$", citation_id)
         if match:
             aliases.add(match.group(1))
 
-    index = citation.get("index")
-    if index is not None:
-        try:
-            aliases.add(f"cite_{int(index)}")
-        except (TypeError, ValueError):
-            pass
     return {alias for alias in aliases if alias}
 
 
 def normalize_answer_citation_markers(answer: str, citations: Iterable[Citation]) -> str:
+    citations = [item for item in citations or [] if isinstance(item, dict)]
+    exact_ids = {str(item["id"]) for item in citations if item.get("id")}
     alias_to_id: Dict[str, str] = {}
     ambiguous_aliases: set[str] = set()
 
@@ -529,21 +563,25 @@ def normalize_answer_citation_markers(answer: str, citations: Iterable[Citation]
         return str(answer or "")
 
     def replace_marker(match: re.Match[str]) -> str:
-        marker_id = match.group(1)
-        citation_id = alias_to_id.get(marker_id)
+        marker_id = match.group("id")
+        citation_id = marker_id if marker_id in exact_ids else alias_to_id.get(marker_id)
         return f"[^{citation_id}]" if citation_id else match.group(0)
 
-    return _CITATION_MARK_RE.sub(replace_marker, str(answer or ""))
+    return _CITATION_TEXT_RE.sub(replace_marker, str(answer or ""))
 
 
 def annotate_used_citations(answer: str, citations: Iterable[Citation]) -> List[Citation]:
     citation_list = list(citations or [])
     answer_text = normalize_answer_citation_markers(str(answer or ""), citation_list)
+    positions: Dict[str, List[re.Match[str]]] = {}
+    for match in _CITATION_TEXT_RE.finditer(answer_text):
+        if cite_id := match.group("id"):
+            positions.setdefault(cite_id, []).append(match)
     annotated: List[Citation] = []
     for citation in citation_list:
         item = dict(citation)
         citation_id = str(item.get("id") or "")
-        matches = [match for match in _CITATION_MARK_RE.finditer(answer_text) if match.group(1) == citation_id]
+        matches = positions.get(citation_id, [])
         used = bool(matches)
         item["used"] = used
         if used:
@@ -563,5 +601,6 @@ def annotate_used_citations(answer: str, citations: Iterable[Citation]) -> List[
                 item["answer_highlights"] = highlights
                 if not item.get("answer_highlight"):
                     item["answer_highlight"] = highlights[0]
-        annotated.append(item)
+        if used:
+            annotated.append(item)
     return annotated

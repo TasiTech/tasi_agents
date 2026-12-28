@@ -26,6 +26,10 @@ image, live_models, default_live_model, brand
 
 项目 `config/config.yaml` 提供基础配置。配置加载顺序见 [配置说明](config.md)。
 
+`.env` 提供部署默认值。服务启动、登录与访问、定时任务默认值和模型连接选项可通过部署与服务端配置管理。Office 预览位于「文档解析」。密码、令牌、密钥和可包含凭据的请求对象只显示配置状态。
+
+各设置表单右上角提供保存按钮。启动设置与数据库连接在重启后生效。更改部署项目名称前，先用正常停服入口停止旧项目。「用户列表 → 初始管理员」用于新数据库首次初始化，已有用户从「用户列表」管理。
+
 ---
 
 ## 2. 页签总览
@@ -107,6 +111,8 @@ llms:
 ```
 
 Live 模型保存到 `live_models` 与 `default_live_model`，字段结构与 `llms` 相同。
+
+各模型的「生成参数」可设置温度、Top P、最大输出 Token 数、频率惩罚和存在惩罚。只填写模型支持的参数。页面设置保存在模型的 `generation` 下，留空沿用模型默认配置。最大输出 Token 数对应 `max_completion_tokens`。
 
 页面内置的普通 LLM 厂商选项包括 `openai`、`deepseek`、`qwen`、`vllm`、`kimi`、`moonshot`、`zhipu`、`stepfun`、`doubao`、`siliconflow`。切换厂商时，页面会自动填入一组示例模型名和服务地址，保存前仍需按实际环境确认。
 

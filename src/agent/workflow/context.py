@@ -27,7 +27,7 @@ class WorkflowRuntimeContext:
         self.agent = agent
         self.workflow = workflow
         self.query = query
-        self.history = history or []
+        self.history = list(history or [])
         self.run_id = run_id
         self.variables: Dict[str, Any] = {
             "query": query,
@@ -65,6 +65,14 @@ class WorkflowRuntimeContext:
     def emit_step(self, node_id: str, status: str, detail: str = "") -> ChunkMessage:
         suffix = f": {detail}" if detail else ""
         return self.chunk("intermediate_chunk", f"[workflow] {node_id} {status}{suffix}", data_type="workflow_status")
+
+    def apply_live_input(self, update):
+        if not update.messages:
+            return
+        texts = [item["text"] for item in update.messages]
+        self.query = "\n\n".join([self.query, *texts])
+        self.history.extend({"role": "user", "content": text} for text in texts)
+        self.variables.update(query=self.query, input=self.query, latest_user_input=texts[-1])
 
     def workflow_state_path(self) -> Optional[Path]:
         run_dir = get_user_workspace_subdir(self.user_id, "workflow_runs", create=True)

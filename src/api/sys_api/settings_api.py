@@ -1,8 +1,11 @@
+import asyncio
 from pathlib import Path
 from copy import deepcopy
 from typing import Annotated, Any, Dict, Optional
+from urllib.parse import urlsplit
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from fastapi import HTTPException, status
+from fastapi import HTTPException, Response, status
 from pydantic import Field
 import yaml
 
@@ -10,12 +13,16 @@ from src.api.base_api import BaseRequest, BaseResponse, raise_http_exception
 from src.agent.tools.workspace_paths import get_user_workspace_root, sync_user_resources
 from src.common.config import get_local_config_path, normalize_llms_config, read_local_config, write_runtime_config
 from src.common.constants import AgentOperatorResultCode
+from src.common.startup_settings import read_profile, save_profile, startup_values
 from src.api.security import current_user, require_admin
-from src.api.settings_security import clear_secrets, preserve_secrets, public_settings, redact_config
+from src.api.settings_security import clear_secrets, preserve_secrets, public_brand, public_settings, redact_config
+from src.api.sys_api.llm_api import validate_generation_settings
 
 
 USER_SETTINGS_KEYS = {"channels", "theme"}
 USER_SETTINGS_DB_KEY_PREFIX = "system:user_settings:"
+_PROVIDER_PARAMS = {"provider", "vendor", "base_url", "endpoint", "url", "api_key", "timeout",
+                    "batch_size", "dimensions", "dimension", "embedding_dim", "api_format"}
 ALLOWED_SETTINGS_KEYS = {
     "workspace",
     "log",
@@ -37,6 +44,8 @@ ALLOWED_SETTINGS_KEYS = {
     "image",
     "live_models",
     "default_live_model",
+    "access",
+    "office_preview",
 }
 
 
@@ -132,13 +141,80 @@ def merge_user_settings(settings: Dict[str, Any], user_id: Optional[str]) -> Dic
     return _deep_merge(settings, user_settings)
 
 
-async def get_settings_api(user_id: Optional[str] = None):
+def _settings_form(config, *, admin):
+    form = deepcopy(config)
+    for name in ("embedding", "rerank", "image"):
+        section = form.get(name)
+        if isinstance(section, dict) and isinstance(section.get("params"), dict):
+            params = section["params"]
+            section["extra_params"] = {key: params.pop(key) for key in list(params) if key not in _PROVIDER_PARAMS}
+    if admin:
+        form["startup"] = startup_values()
+        if pending := read_profile().get("database"):
+            form["database"] = pending
+    return form
+
+
+def _validate_shared_settings(updates):
+    for section in ("llms", "live_models"):
+        validate_generation_settings(updates.get(section, {}))
     try:
-        if user_id:
-            sync_user_resources(user_id)
+        access = updates.get("access", {})
+        if access:
+            if "session_seconds" in access and not 300 <= int(access["session_seconds"]) <= 86400:
+                raise ValueError
+            if any(key in access and type(access[key]) is not bool for key in ("secure_cookies", "allow_registration")):
+                raise ValueError
+            origins = access.get("allowed_origins", "")
+            origins = origins if isinstance(origins, list) else origins.replace("\n", ",").split(",")
+            for origin in origins:
+                if not origin.strip():
+                    continue
+                url = urlsplit(origin.strip())
+                if (url.scheme not in {"http", "https"} or not url.hostname or url.username is not None
+                        or url.query or url.fragment or url.path not in {"", "/"} or "*" in origin):
+                    raise ValueError
+                _ = url.port
+        cron = updates.get("cron", {})
+        if "timezone" in cron:
+            ZoneInfo(cron["timezone"])
+        if "poll_interval_seconds" in cron and not 0.2 <= float(cron["poll_interval_seconds"]) <= 3600:
+            raise ValueError
+        office = updates.get("office_preview", {})
+        if office:
+            from src.api.onlyoffice import _service_url
+
+            for key in ("viewer_url", "storage_url"):
+                if office.get(key):
+                    _service_url(office[key])
+            if office.get("jwt_secret") and len(office["jwt_secret"].encode()) < 32:
+                raise ValueError
+        kb = updates.get("knowledge_base", {})
+        if "internal_api_port" in kb and not 1 <= int(kb["internal_api_port"]) <= 65535:
+            raise ValueError
+    except (TypeError, ValueError, AttributeError, ZoneInfoNotFoundError):
+        raise HTTPException(400, "Invalid service, schedule or office configuration") from None
+
+
+async def get_settings_api(user_id: Optional[str] = None):
+    return await asyncio.to_thread(_read_settings, user_id)
+
+
+def get_public_brand_api(response: Response) -> dict[str, dict[str, str]]:
+    try:
+        brand = public_brand(read_local_config())
+    except Exception:
+        raise HTTPException(503, "Brand unavailable") from None
+    response.headers["Cache-Control"] = "no-store"
+    return {"brand": brand}
+
+
+def _read_settings(user_id: Optional[str]):
+    try:
         config = read_local_config()
-        merged = merge_user_settings(sanitize_settings(config), user_id)
         actor = current_user()
+        merged = _settings_form(merge_user_settings(sanitize_settings(config), user_id),
+                                admin=bool(actor and actor["role"] == "admin"))
         if actor is not None and actor["role"] != "admin":
             # Channel credentials are personal; never merge global channel secrets
             # into an ordinary user's response.
@@ -171,7 +247,12 @@ async def update_settings_api(req: Annotated[UpdateSettingsRequest, "UpdateSetti
         if actor is not None and actor["role"] != "admin":
             if set(req.settings) - USER_SETTINGS_KEYS or any(not path or path[0] not in USER_SETTINGS_KEYS for path in req.clear_secrets):
                 require_admin()
-        effective = merge_user_settings(config, req.user_id)
+        admin = bool(actor and actor["role"] == "admin")
+        effective = _settings_form(merge_user_settings(config, req.user_id), admin=admin)
+        if admin and "startup" in req.settings:
+            if not isinstance(req.settings["startup"], dict):
+                raise HTTPException(400, "Invalid startup configuration")
+            next_settings["startup"] = req.settings["startup"]
         if actor is not None and actor["role"] != "admin":
             effective = read_user_settings(actor["user_id"])
         next_settings = preserve_secrets(next_settings, effective)
@@ -185,6 +266,27 @@ async def update_settings_api(req: Annotated[UpdateSettingsRequest, "UpdateSetti
             if path[0] not in target and path[0] in effective:
                 target[path[0]] = deepcopy(effective[path[0]])
             clear_secrets(target, [path])
+        startup = shared_updates.pop("startup", {})
+        changes = {key: value for key, value in startup.items() if effective["startup"].get(key) != value} if startup else {}
+        for name in ("embedding", "rerank", "image"):
+            section = shared_updates.get(name)
+            if isinstance(section, dict) and "extra_params" in section:
+                extra = section.pop("extra_params")
+                if not isinstance(extra, dict):
+                    raise HTTPException(400, "Additional model parameters must be a JSON object")
+                if _PROVIDER_PARAMS.intersection(extra):
+                    raise HTTPException(400, "Use the individual model fields for standard parameters")
+                section["params"] = {**extra, **(section.get("params") or {})}
+        _validate_shared_settings(shared_updates)
+        if admin and "database" in shared_updates:
+            database = shared_updates.pop("database")
+            if database != effective.get("database"):
+                changes["database"] = database
+        if changes:
+            try:
+                save_profile(changes)
+            except ValueError:
+                raise HTTPException(400, "Invalid startup configuration") from None
         config.update(shared_updates)
         if not req.user_id:
             config.update(user_updates)
@@ -193,6 +295,10 @@ async def update_settings_api(req: Annotated[UpdateSettingsRequest, "UpdateSetti
             from src.common.log import apply_runtime_log_config
 
             apply_runtime_log_config(runtime_config)
+        if "cron" in shared_updates:
+            from src.agent.cron.service import CronServiceRegistry
+
+            CronServiceRegistry.apply_settings(runtime_config["cron"])
         if req.user_id:
             sync_user_resources(req.user_id)
             if user_updates:

@@ -49,7 +49,7 @@ export function stringifyToolValue(value: unknown): string {
   }
 }
 
-export function toolEventsFromIntermediateChunk(content: string, dataType = "text"): UiToolEvent[] {
+export function toolEventsFromIntermediateChunk(content: string, dataType = "text", time?: string): UiToolEvent[] {
   const normalized = normalizeReasoningStreamChunk(content).trim();
   if (!normalized && (!isReasoningDataType(dataType) || !content)) {
     return [];
@@ -65,7 +65,7 @@ export function toolEventsFromIntermediateChunk(content: string, dataType = "tex
         status: "running",
         ok: true,
         content: "",
-        createdAt: new Date().toISOString(),
+        createdAt: time,
       },
     ];
   }
@@ -81,7 +81,7 @@ export function toolEventsFromIntermediateChunk(content: string, dataType = "tex
         status: isToolFailureText(resultText) ? "failed" : "completed",
         ok: !isToolFailureText(resultText),
         content: resultText,
-        completedAt: new Date().toISOString(),
+        completedAt: time,
       },
     ];
   }
@@ -94,7 +94,8 @@ export function toolEventsFromIntermediateChunk(content: string, dataType = "tex
       status: isToolFailureText(normalized) ? "failed" : "completed",
       ok: !isToolFailureText(normalized),
       content: isReasoningDataType(dataType) ? normalizeReasoningStreamChunk(content) : normalized,
-      completedAt: new Date().toISOString(),
+      createdAt: time,
+      completedAt: time,
     },
   ];
 }
@@ -105,7 +106,11 @@ export function mergeStreamingToolEvents(current: UiToolEvent[], incoming: UiToo
     const event = { ...item, replyOffset };
     const last = next[next.length - 1];
     if (isReasoningDataType(event.dataType) && last && last.replyOffset === replyOffset && isReasoningDataType(last.dataType)) {
-      next[next.length - 1] = { ...last, content: last.content + event.content };
+      next[next.length - 1] = {
+        ...last,
+        content: last.content + event.content,
+        completedAt: event.completedAt || last.completedAt,
+      };
     } else {
       const call = event.dataType === "tool_result" && event.toolName === "tool"
         ? [...next].reverse().find((item) => item.dataType === "tool_call")
@@ -131,6 +136,36 @@ export interface ReplyState {
 
 export const emptyReply: ReplyState = { content: "", length: 0, reasoning: "", events: [] };
 
+export interface RecoveredTurn {
+  input?: string;
+  reply: ReplyState;
+  citations?: unknown;
+  followupQuestions?: string;
+}
+
+export interface RecoveredRun {
+  id: string;
+  created: number;
+  historyStartedAt?: string;
+  turns: RecoveredTurn[];
+}
+
+export function appendRecoveredChunk(turns: RecoveredTurn[], response: AppResponseMessage): RecoveredTurn[] {
+  const chunk = response.chunk_message;
+  const current = turns[turns.length - 1];
+  if (chunk.data_type === "followup_turn") {
+    return [...turns, { input: String(chunk.content), reply: emptyReply }];
+  }
+  if (chunk.data_type === "citations") {
+    return [...turns.slice(0, -1), { ...current, citations: chunk.content }];
+  }
+  if (chunk.data_type === "followup_questions") {
+    return [...turns.slice(0, -1), { ...current, followupQuestions: String(chunk.content) }];
+  }
+  const reply = appendReplyChunk(current.reply, response);
+  return reply === current.reply ? turns : [...turns.slice(0, -1), { ...current, reply }];
+}
+
 export function appendReplyChunk(reply: ReplyState, response: AppResponseMessage): ReplyState {
   const chunk = response.chunk_message;
   const content = String(chunk.content ?? "");
@@ -142,7 +177,7 @@ export function appendReplyChunk(reply: ReplyState, response: AppResponseMessage
   if (!thinking && chunk.chunk_type !== "intermediate_chunk") return reply;
   if (["citations", "followup_questions", "audio"].includes(chunk.data_type)) return reply;
   const value = typeof chunk.content === "string" ? content : stringifyToolValue(chunk.content);
-  const events = toolEventsFromIntermediateChunk(value, chunk.data_type);
+  const events = toolEventsFromIntermediateChunk(value, chunk.data_type, chunk.time);
   if (!events.length) return reply;
   return {
     ...reply,
@@ -152,6 +187,21 @@ export function appendReplyChunk(reply: ReplyState, response: AppResponseMessage
 }
 
 type ReplyPart = { text: string } | { events: UiToolEvent[] };
+
+export function toolTraceElapsedSeconds(events: UiToolEvent[]): number {
+  let first = Infinity;
+  let last = -Infinity;
+  for (const { createdAt, completedAt } of events) {
+    for (const time of [createdAt, completedAt]) {
+      const timestamp = time ? Date.parse(time) : NaN;
+      if (Number.isFinite(timestamp)) {
+        first = Math.min(first, timestamp);
+        last = Math.max(last, timestamp);
+      }
+    }
+  }
+  return last > first ? Math.floor((last - first) / 1000) : 0;
+}
 
 export function replyParts(content: string, events: UiToolEvent[] = []): ReplyPart[] {
   if (!events.length) return content ? [{ text: content }] : [];
@@ -169,11 +219,13 @@ export function replyParts(content: string, events: UiToolEvent[] = []): ReplyPa
         offset++;
       }
     }
-    if (cursor > start) parts.push({ text: content.slice(start, cursor) });
+    const text = content.slice(start, cursor);
+    if (text.trim()) parts.push({ text });
     const last = parts[parts.length - 1];
     if (last && "events" in last) last.events.push(event);
     else parts.push({ events: [event] });
   }
-  if (cursor < content.length) parts.push({ text: content.slice(cursor) });
+  const tail = content.slice(cursor);
+  if (tail.trim()) parts.push({ text: tail });
   return parts;
 }

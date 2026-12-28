@@ -1,6 +1,5 @@
 import asyncio
 import json as json_module
-import os
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import urlsplit, parse_qs
@@ -9,6 +8,7 @@ import requests
 from fastapi import HTTPException
 from src.agent.runtime.usage import record_activity
 from src.common import HttpClient, logger
+from src.common.config import named_setting
 from src.common import (
     RETRIEVAL_TYPE_VECTOR,
     RETRIEVAL_TYPE_KEYWORD,
@@ -31,7 +31,7 @@ class KnowledgeBaseClient(object):
     def _uses_internal_api(url):
         target = urlsplit(url)
         return (target.hostname in {"localhost", "127.0.0.1", "::1"}
-                and target.port == int(os.getenv("TASI_INTERNAL_API_PORT", "10706"))
+                and target.port == int(named_setting("knowledge_base", "internal_api_port", "TASI_INTERNAL_API_PORT", 10706))
                 and target.path.startswith("/kb/")
                 and ("src.app" in sys.modules or "src.cli.local_backend" in sys.modules))
 
@@ -40,7 +40,7 @@ class KnowledgeBaseClient(object):
             # Separate remote KB installations need an explicitly configured,
             # user-scoped credential. Never forward the WebUI session externally.
             remote_headers = {**(headers or {})}
-            token = os.getenv("TASI_KB_ACCESS_TOKEN")
+            token = named_setting("knowledge_base", "access_token", "TASI_KB_ACCESS_TOKEN", "")
             if token:
                 remote_headers["Authorization"] = "Bearer " + token
             return HttpClient.execute_wait_response(url=url, method=method, json=json, headers=remote_headers, **kwargs)

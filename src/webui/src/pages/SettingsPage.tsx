@@ -3,9 +3,14 @@ import type { ChangeEvent } from "react";
 import { ApiClient } from "../api/client";
 import type { AllowedPhoneRecord, UserRecord } from "../api/client";
 import ResetPasswordDialog from "../components/ResetPasswordDialog";
+import PersonalizationSettings from "../components/PersonalizationSettings";
+import { AgentConcurrencySettings } from "../components/AgentRuntimeSettingsCard";
 import { applyThemeConfig, THEME_PRESETS } from "../theme";
 import type { ThemePresetKey } from "../theme";
 import type { AuthUser, TranslateFn } from "../types";
+import { audioFields, bootstrapAdminFields, documentFields, documentParserFields, generationFields, kbConnectionFields,
+  ocrFields, officeFields, parseSettingsField, providerExtraFields,
+  type SettingField } from "../utils/settingsFields";
 
 interface SettingsPageProps {
   api: ApiClient;
@@ -22,7 +27,7 @@ interface SettingsPageProps {
   onBrandChange?: (brand: Record<string, unknown>) => void;
 }
 
-type SettingsTab = "profile" | "service" | "model" | "channel" | "knowledge" | "document" | "users" | "theme" | "brand";
+type SettingsTab = "profile" | "personalization" | "service" | "model" | "channel" | "knowledge" | "document" | "users" | "theme" | "brand";
 type ModelTab = "llm" | "live" | "asr" | "tts" | "embedding" | "rerank" | "imageEmbedding" | "imageCaption";
 type ChannelTab = "email" | "wechat";
 type DocumentParserType = "mineru" | "paddleocr";
@@ -343,6 +348,7 @@ export default function SettingsPage({
   const [modelTab, setModelTab] = useState<ModelTab>("llm");
   const [channelTab, setChannelTab] = useState<ChannelTab>("email");
   const [settings, setSettings] = useState<Record<string, unknown>>({});
+  const [extraDrafts, setExtraDrafts] = useState<Record<string, string | boolean>>({});
   const [settingsLoaded, setSettingsLoaded] = useState(false);
   const [workspaceBasePath, setWorkspaceBasePath] = useState("");
   const [logLevel, setLogLevel] = useState("DEBUG");
@@ -351,6 +357,9 @@ export default function SettingsPage({
   const [redisPort, setRedisPort] = useState(6379);
   const [redisDb, setRedisDb] = useState(0);
   const [redisPassword, setRedisPassword] = useState("");
+  const [sqlitePath, setSqlitePath] = useState("");
+  const [redisMaxConnections, setRedisMaxConnections] = useState(20);
+  const [logPath, setLogPath] = useState("");
   const [memoryBackend, setMemoryBackend] = useState("file");
   const [memoryTopK, setMemoryTopK] = useState(5);
 
@@ -564,6 +573,7 @@ export default function SettingsPage({
       const result = await api.getSettings(userId);
       const nextSettings = result.settings || {};
       setSettings(nextSettings);
+      setExtraDrafts({});
       setSelectedModelName((prev) => {
         const names = Object.keys(sectionOf(nextSettings, "llms"));
         const configuredDefault = asString(nextSettings.default_llm);
@@ -581,11 +591,14 @@ export default function SettingsPage({
       setWorkspaceBasePath(asString(workspace.base_path));
 
       const log = sectionOf(nextSettings, "log");
+      setLogPath(asString(log.log_path));
       setLogLevel(asString(log.log_level, "DEBUG"));
 
       const database = sectionOf(nextSettings, "database");
       setDatabaseType(asString(database.type, "sqlite"));
       const redis = sectionOf(database, "redis");
+      setSqlitePath(asString(sectionOf(database, "sqlite").db_path));
+      setRedisMaxConnections(asNumber(redis.max_connections, 20));
       setRedisHost(asString(redis.host));
       setRedisPort(asNumber(redis.port, 6379));
       setRedisDb(asNumber(redis.db, 0));
@@ -796,22 +809,96 @@ export default function SettingsPage({
     }
   };
 
+  const clearConfiguredValue = async (path: string[]): Promise<void> => {
+    try {
+      await api.updateSettings(userId, {}, [path]);
+      await refresh();
+      setNotice(tr("Stored value cleared", "已清除保存的值"));
+    } catch { setError(tr("Could not clear the stored value", "无法清除保存的值")); }
+  };
+
   const secretInput = (value: string, onChange: (value: string) => void, path: string[]): JSX.Element => {
     const section = path.slice(0, -1).reduce<Record<string, unknown>>((current, key) => sectionOf(current, key), settings);
     const configured = asBoolean(section[`${path[path.length - 1]}_configured`]);
-    const clear = async (): Promise<void> => {
-      try {
-        await api.updateSettings(userId, {}, [path]);
-        await refresh();
-        onChange("");
-        setNotice(tr("Credential cleared", "凭证已清除"));
-      } catch (error) { setError(String(error)); }
-    };
     return <span>
       <input type="password" autoComplete="new-password" value={value} onChange={(event) => onChange(event.target.value)}
         placeholder={configured ? tr("Configured; leave blank to keep", "已配置，留空保持原值") : tr("Not configured", "未配置")} />
-      {configured && <button type="button" onClick={() => void clear()}>{tr("Clear", "清除")}</button>}
+      {configured && <button type="button" onClick={() => void clearConfiguredValue(path)}>{tr("Clear", "清除")}</button>}
     </span>;
+  };
+
+  const extraFields = (path: string[], fields: SettingField[], placeholder?: string): JSX.Element => {
+    const section = path.reduce<Record<string, unknown>>((current, key) => sectionOf(current, key), settings);
+    return <div className="settings-form-grid">
+      {fields.map(field => {
+        const fieldPath = [...path, field.key];
+        const id = JSON.stringify(fieldPath);
+        const saved = section[field.key] ?? field.fallback ?? "";
+        const edit = (value: string | boolean) => setExtraDrafts(previous => ({ ...previous, [id]: value }));
+        const protectedValue = field.kind === "object" || field.kind === "secret";
+        const value = extraDrafts[id] ?? (protectedValue ? "" : saved);
+        const label = tr(field.en, field.zh);
+        if (field.kind === "boolean") return <label key={id} className="checkbox-line">
+          <input type="checkbox" checked={value === true || value === "true"} onChange={event => edit(event.target.checked)} />
+          {label}
+        </label>;
+        return <label key={id} className={field.kind === "object" ? "wide-field" : undefined}>
+          {label}
+          {field.kind === "secret" ? secretInput(String(value), edit, fieldPath)
+            : field.kind === "object" ? <>
+              <textarea value={String(value)} autoComplete="off" onChange={event => edit(event.target.value)}
+                placeholder={field.kind === "object" && section[`${field.key}_configured`]
+                  ? tr("Configured; leave blank to keep", "已配置，留空保持原值") : undefined} />
+              {field.kind === "object" && Boolean(section[`${field.key}_configured`]) && <button type="button"
+                onClick={() => void clearConfiguredValue(fieldPath)}>{tr("Clear", "清除")}</button>}
+            </> : <input type={field.kind === "number" ? "number" : "text"} value={String(value)}
+              min={field.min} max={field.max} step={field.integer ? 1 : field.kind === "number" ? "any" : undefined}
+              placeholder={placeholder}
+              onChange={event => edit(event.target.value)} />}
+        </label>;
+      })}
+    </div>;
+  };
+
+  const extraPatch = (path: string[], fields: SettingField[], clearBlank = false): Record<string, unknown> | undefined => {
+    const result: Record<string, unknown> = {};
+    for (const field of fields) {
+      const draft = extraDrafts[JSON.stringify([...path, field.key])];
+      if (draft === undefined) continue;
+      try {
+        const value = parseSettingsField(field, draft);
+        if (value !== undefined || clearBlank) result[field.key] = value;
+      } catch {
+        setError(`${tr("Invalid value", "配置格式有误")} · ${tr(field.en, field.zh)}`);
+        return undefined;
+      }
+    }
+    return result;
+  };
+
+  const generationSettings = (section: "llms" | "live_models", selected: string, target: string) => {
+    const draft = extraPatch([section, selected, "generation"], generationFields, true);
+    if (!draft) return undefined;
+    const models = sectionOf(settings, section);
+    return {
+      ...sectionOf(sectionOf(models, selected), "generation"),
+      ...sectionOf(sectionOf(models, target), "generation"),
+      ...draft,
+    };
+  };
+
+  const generationForm = (section: "llms" | "live_models", model: string): JSX.Element => (
+    <div className="settings-subsection settings-divider settings-generation">
+      <h4>{tr("Generation parameters", "生成参数")}</h4>
+      <p className="muted">{tr("Leave a field blank to use the model's default configuration.", "留空使用模型默认配置。")}</p>
+      {extraFields([section, model, "generation"], generationFields, tr("Default", "默认"))}
+    </div>
+  );
+
+  const saveExtras = async (section: string, fields: SettingField[], message: string): Promise<void> => {
+    const patch = extraPatch([section], fields);
+    if (!patch || !Object.keys(patch).length) return;
+    await saveSettings({ [section]: section === "startup" ? patch : { ...sectionOf(settings, section), ...patch } }, message);
   };
 
   const refreshProfile = useCallback(async () => {
@@ -931,11 +1018,15 @@ export default function SettingsPage({
         port: redisPort,
         db: redisDb,
         password: redisPassword,
+        max_connections: redisMaxConnections,
       };
+      delete database.sqlite;
+    } else {
+      database.sqlite = { ...sectionOf(sectionOf(settings, "database"), "sqlite"), db_path: sqlitePath.trim() };
+      delete database.redis;
     }
 
     const nextSettings = {
-      ...settings,
       workspace: {
         ...sectionOf(settings, "workspace"),
         base_path: workspaceBasePath.trim(),
@@ -943,6 +1034,7 @@ export default function SettingsPage({
       log: {
         ...sectionOf(settings, "log"),
         log_level: logLevel.trim() || "DEBUG",
+        log_path: logPath.trim(),
       },
       database,
       memory: {
@@ -957,7 +1049,8 @@ export default function SettingsPage({
         user_id: userId.trim() || "111111",
       },
     };
-    const saved = await saveSettings(nextSettings, tr("Service settings saved", "服务设置已保存"));
+    const saved = await saveSettings(nextSettings, tr("Service settings saved. Database changes apply after restart.",
+      "服务设置已保存。数据库连接的改动将在重启后生效。"));
     if (saved) {
       onSaveDefaults();
     }
@@ -969,20 +1062,24 @@ export default function SettingsPage({
       setError(tr("Enter a model name first", "请先输入模型名"));
       return;
     }
+    const generation = generationSettings("llms", selectedModelName, modelName);
+    if (!generation) return;
+    const configured = llms[selectedModelName] || {};
     const model = withoutLegacyModelFields({
       ...(selectedModelName ? llms[selectedModelName] || {} : {}),
       ...(llms[modelName] || {}),
-      provider: vendor.trim() || "openai",
+      provider: configured.provider && configured.provider !== configured.vendor ? configured.provider : vendor.trim() || "openai",
       vendor: vendor.trim() || "openai",
       base_url: baseUrl.trim(),
       api_key: apiKey.trim(),
       supports_response_format: supportsResponseFormat,
       retry_without_response_format_on_timeout: retryWithoutResponseFormatOnTimeout,
+      generation,
     });
     const nextLlms = { ...llms, [modelName]: model };
     const nextDefaultModel = modelName;
     const saved = await saveSettings(
-      { ...settings, llms: nextLlms, default_llm: nextDefaultModel },
+      { llms: nextLlms, default_llm: nextDefaultModel },
       tr("Model settings saved", "模型设置已保存"),
     );
     if (saved) {
@@ -1002,7 +1099,7 @@ export default function SettingsPage({
     const nextDefaultModel = defaultModel === selectedModelName ? nextNames[0] || "" : defaultModel;
     const removedName = selectedModelName;
     const saved = await saveSettings(
-      { ...settings, llms: nextLlms, default_llm: nextDefaultModel },
+      { llms: nextLlms, default_llm: nextDefaultModel },
       tr("Model deleted", "模型已删除"),
     );
     if (saved) {
@@ -1020,21 +1117,24 @@ export default function SettingsPage({
       setError(tr("Enter a model name first", "请先输入模型名"));
       return;
     }
+    const generation = generationSettings("live_models", selectedLiveModelName, modelName);
+    if (!generation) return;
+    const configured = liveModels[selectedLiveModelName] || {};
     const model = withoutLegacyModelFields({
       ...(selectedLiveModelName ? liveModels[selectedLiveModelName] || {} : {}),
       ...(liveModels[modelName] || {}),
-      provider: liveVendor.trim() || "openai",
+      provider: configured.provider && configured.provider !== configured.vendor ? configured.provider : liveVendor.trim() || "openai",
       vendor: liveVendor.trim() || "openai",
       base_url: liveBaseUrl.trim(),
       api_key: liveApiKey.trim(),
       supports_response_format: liveSupportsResponseFormat,
       retry_without_response_format_on_timeout: liveRetryWithoutResponseFormatOnTimeout,
+      generation,
     });
     const nextLiveModels = { ...liveModels, [modelName]: model };
     const nextDefaultLiveModel = modelName;
     const saved = await saveSettings(
       {
-        ...settings,
         live_models: nextLiveModels,
         default_live_model: nextDefaultLiveModel,
       },
@@ -1058,7 +1158,6 @@ export default function SettingsPage({
     const removedName = selectedLiveModelName;
     const saved = await saveSettings(
       {
-        ...settings,
         live_models: nextLiveModels,
         default_live_model: nextDefaultLiveModel,
       },
@@ -1093,9 +1192,10 @@ export default function SettingsPage({
 
   const saveTtsModel = async (): Promise<void> => {
     const audioFormat = ttsFormat.trim() || "pcm";
+    const advanced = extraPatch(["tts"], audioFields);
+    if (!advanced) return;
     await saveSettings(
       {
-        ...settings,
         tts: {
           ...sectionOf(settings, "tts"),
           type: ttsType.trim(),
@@ -1104,12 +1204,12 @@ export default function SettingsPage({
           model: ttsModel.trim(),
           voice: ttsVoice.trim(),
           format: audioFormat,
-          aformat: audioFormat,
           sample_rate: ttsSampleRate,
           channels: ttsChannels,
           volume: ttsVolume,
           speech_rate: ttsSpeechRate,
           pitch_rate: ttsPitchRate,
+          ...advanced,
         },
       },
       tr("TTS model settings saved", "TTS 模型设置已保存"),
@@ -1117,10 +1217,13 @@ export default function SettingsPage({
   };
 
   const saveTextEmbeddingModel = async (): Promise<void> => {
+    const advanced = extraPatch(["embedding"], providerExtraFields);
+    if (!advanced) return;
     const currentEmbedding = sectionOf(settings, "embedding");
     const embeddingUrl = splitConfiguredUrl(embeddingBaseUrl, "embedding");
     const nextEmbedding: Record<string, unknown> = {
       ...currentEmbedding,
+      ...advanced,
       provider: embeddingProvider.trim() || "openai",
       vendor: embeddingProvider.trim() || "openai",
       model_name: embeddingModelName.trim(),
@@ -1139,7 +1242,6 @@ export default function SettingsPage({
 
     await saveSettings(
       {
-        ...settings,
         embedding: nextEmbedding,
       },
       tr("Text embedding settings saved", "文本 Embedding 设置已保存"),
@@ -1147,10 +1249,13 @@ export default function SettingsPage({
   };
 
   const saveRerankModel = async (): Promise<void> => {
+    const advanced = extraPatch(["rerank"], providerExtraFields);
+    if (!advanced) return;
     const currentRerank = sectionOf(settings, "rerank");
     const rerankUrl = splitConfiguredUrl(rerankBaseUrl, "rerank");
     const nextRerank: Record<string, unknown> = {
       ...currentRerank,
+      ...advanced,
       provider: rerankProvider.trim() || "openai",
       vendor: rerankProvider.trim() || "openai",
       model_name: rerankModelName.trim(),
@@ -1167,7 +1272,6 @@ export default function SettingsPage({
 
     await saveSettings(
       {
-        ...settings,
         rerank: nextRerank,
       },
       tr("Rerank settings saved", "Rerank 模型设置已保存"),
@@ -1175,11 +1279,14 @@ export default function SettingsPage({
   };
 
   const saveImageEmbeddingModel = async (): Promise<void> => {
+    const advanced = extraPatch(["image"], providerExtraFields);
+    if (!advanced) return;
     const currentImage = sectionOf(settings, "image");
     const imageUrl = splitConfiguredUrl(imageEmbeddingBaseUrl, "imageEmbedding");
     const imageApiFormat = imageEmbeddingApiFormatFor(imageEmbeddingProvider, imageEmbeddingApiFormat);
     const nextImage: Record<string, unknown> = {
       ...currentImage,
+      ...advanced,
       provider: imageEmbeddingProvider.trim() || "openai",
       vendor: imageEmbeddingProvider.trim() || "openai",
       model_name: imageEmbeddingModelName.trim(),
@@ -1199,7 +1306,6 @@ export default function SettingsPage({
 
     await saveSettings(
       {
-        ...settings,
         image: nextImage,
       },
       tr("Image embedding settings saved", "图片 Embedding 设置已保存"),
@@ -1280,11 +1386,13 @@ export default function SettingsPage({
   };
 
   const saveKnowledgeBase = async (): Promise<void> => {
+    const advanced = extraPatch(["knowledge_base"], kbConnectionFields);
+    if (!advanced) return;
     await saveSettings(
       {
-        ...settings,
         knowledge_base: {
           ...sectionOf(settings, "knowledge_base"),
+          ...advanced,
           server_url: kbServerUrl.trim(),
           db: {
             ...sectionOf(sectionOf(settings, "knowledge_base"), "db"),
@@ -1308,6 +1416,10 @@ export default function SettingsPage({
   };
 
   const saveDocumentParsing = async (): Promise<void> => {
+    const advanced = extraPatch(["document"], documentFields);
+    const parserFields = extraPatch(["document", "parser"], documentParserFields);
+    const parserAdvanced = extraPatch(["document", "parser", "paddleocr"], ocrFields);
+    if (!advanced || !parserFields || !parserAdvanced) return;
     const currentDocument = sectionOf(settings, "document");
     const currentParser = sectionOf(currentDocument, "parser");
     const mineruBackend = asMinerUBackend(docParserBackend);
@@ -1318,11 +1430,12 @@ export default function SettingsPage({
     const paddleOcrLocalModelName = docPaddleOcrLocalModelName.trim() || "PaddleOCR-VL-0.9B";
     await saveSettings(
       {
-        ...settings,
         document: {
           ...currentDocument,
+          ...advanced,
           parser: {
             ...currentParser,
+            ...parserFields,
             type: parserType,
             mineru: {
               ...sectionOf(currentParser, "mineru"),
@@ -1331,6 +1444,7 @@ export default function SettingsPage({
             },
             paddleocr: {
               ...sectionOf(currentParser, "paddleocr"),
+              ...parserAdvanced,
               mode: paddleOcrMode,
               vl_rec_backend: paddleOcrMode === "server" ? paddleOcrBackend : "",
               vl_rec_server_url: paddleOcrMode === "server" ? docPaddleOcrServerUrl.trim() : "",
@@ -1429,19 +1543,31 @@ export default function SettingsPage({
     }
   };
 
+  const modelSave: { run: () => Promise<void>; disabled?: boolean } = ({
+    llm: { run: saveModel, disabled: !newModelName.trim() },
+    live: { run: saveLiveModel, disabled: !newLiveModelName.trim() },
+    asr: { run: saveAsrModel },
+    tts: { run: saveTtsModel },
+    embedding: { run: saveTextEmbeddingModel },
+    rerank: { run: saveRerankModel },
+    imageEmbedding: { run: saveImageEmbeddingModel },
+    imageCaption: { run: saveImageCaptionModel },
+  })[modelTab];
+
   const tabs: Array<{ key: SettingsTab; label: string }> = [
     { key: "profile", label: tr("Profile", "个人信息") },
-    { key: "service", label: tr("Service", "服务") },
+    { key: "personalization", label: tr("User Profile", "用户画像") },
     { key: "model", label: tr("Models", "模型") },
-    { key: "channel", label: tr("Channels", "通道") },
     { key: "knowledge", label: tr("Knowledge Base", "知识库") },
     { key: "document", label: tr("Document Parsing", "文档解析") },
+    { key: "channel", label: tr("Channels", "通道") },
+    { key: "service", label: tr("Service", "服务") },
     { key: "users", label: tr("Users", "用户列表") },
-    { key: "theme", label: tr("Theme", "主题") },
     { key: "brand", label: tr("Brand", "品牌") },
+    { key: "theme", label: tr("Theme", "主题") },
   ];
 
-  const visibleTabs = isAdmin ? tabs : tabs.filter((tab) => tab.key === "profile" || tab.key === "channel" || tab.key === "theme");
+  const visibleTabs = isAdmin ? tabs : tabs.filter((tab) => ["profile", "personalization", "channel", "theme"].includes(tab.key));
 
   useEffect(() => {
     if (!visibleTabs.some((tab) => tab.key === activeTab)) {
@@ -1459,11 +1585,21 @@ export default function SettingsPage({
         ))}
       </div>
 
+      {error && <p className="error-text" role="alert">{error}</p>}
+      {notice && <p className="ok-text" role="status">{notice}</p>}
+
+      {activeTab === "personalization" && <PersonalizationSettings key={userId} api={api} tr={tr} />}
+
       {activeTab === "brand" && (
         <section className="card settings-panel">
           <div className="settings-card-header">
             <h3>{tr("Brand", "品牌")}</h3>
-            <button onClick={() => void refresh()}>{tr("Reload", "重新加载")}</button>
+            <div className="settings-header-actions">
+              <button type="button" onClick={() => void refresh()}>{tr("Reload", "重新加载")}</button>
+              <button type="button" className="btn-primary" onClick={() => void saveBrand()}>
+                {tr("Save Brand", "保存品牌")}
+              </button>
+            </div>
           </div>
           <div className="brand-settings-layout">
             <div className="settings-form-grid single-column">
@@ -1514,11 +1650,6 @@ export default function SettingsPage({
               </div>
             </div>
           </div>
-          <div className="toolbar-row settings-save-row">
-            <button className="btn-primary" onClick={() => void saveBrand()}>
-              {tr("Save Brand", "保存品牌")}
-            </button>
-          </div>
         </section>
       )}
 
@@ -1526,7 +1657,12 @@ export default function SettingsPage({
         <section className="card settings-panel">
           <div className="settings-card-header">
             <h3>{tr("Profile", "个人信息")}</h3>
-            <button onClick={() => void refreshProfile()}>{tr("Reload", "重载")}</button>
+            <div className="settings-header-actions">
+              <button type="button" onClick={() => void refreshProfile()}>{tr("Reload", "重载")}</button>
+              <button type="button" className="btn-primary" onClick={() => void saveProfile()}>
+                {tr("Save Profile", "保存个人信息")}
+              </button>
+            </div>
           </div>
           <div className="settings-form-grid">
             <label>
@@ -1558,11 +1694,6 @@ export default function SettingsPage({
               <input type="password" value={confirmPassword} onChange={(e) => setConfirmPassword(e.target.value)} />
             </label>
           </div>
-          <div className="toolbar-row settings-save-row">
-            <button className="btn-primary" onClick={() => void saveProfile()}>
-              {tr("Save Profile", "保存个人信息")}
-            </button>
-          </div>
           {profileError && <p className="error-text">{profileError}</p>}
         </section>
       )}
@@ -1572,15 +1703,6 @@ export default function SettingsPage({
           <div className="settings-card-header">
             <h3>{tr("Users", "用户列表")}</h3>
             <button onClick={() => void refreshUsers()}>{tr("Reload", "重载")}</button>
-          </div>
-          <div className="toolbar-row">
-            <label>
-              {tr("New User Phone", "新增用户手机号")}
-              <input value={newUserPhone} onChange={(e) => setNewUserPhone(e.target.value)} />
-            </label>
-            <button className="btn-primary" onClick={() => void addUserPhone()}>
-              {tr("Add Phone", "添加手机号")}
-            </button>
           </div>
           <h4>{tr("Registered Users", "已注册用户")}</h4>
           {resetTarget && <ResetPasswordDialog api={api} user={resetTarget} tr={tr}
@@ -1615,6 +1737,15 @@ export default function SettingsPage({
             ))}
           </div>
           <h4>{tr("Allowed Phones", "可注册手机号")}</h4>
+          <div className="toolbar-row">
+            <label>
+              {tr("New User Phone", "新增用户手机号")}
+              <input value={newUserPhone} onChange={(e) => setNewUserPhone(e.target.value)} />
+            </label>
+            <button className="btn-primary" onClick={() => void addUserPhone()}>
+              {tr("Add Phone", "添加手机号")}
+            </button>
+          </div>
           <div className="table-like user-admin-table">
             <div className="row table-head">
               <span>{tr("Phone", "手机号")}</span>
@@ -1629,6 +1760,17 @@ export default function SettingsPage({
               </div>
             ))}
           </div>
+          <div className="settings-subsection settings-divider">
+            <div className="settings-section-header">
+              <h4>{tr("Initial administrator", "初始管理员")}</h4>
+              <div className="settings-header-actions">
+                <button type="button" className="btn-primary" onClick={() => void saveExtras("startup", bootstrapAdminFields,
+                  tr("Initial administrator settings saved", "初始管理员设置已保存"))}>{tr("Save", "保存")}</button>
+              </div>
+            </div>
+            <p className="muted">{tr("Used when initializing a new database.", "用于新数据库首次初始化。")}</p>
+            {extraFields(["startup"], bootstrapAdminFields)}
+          </div>
         </section>
       )}
 
@@ -1636,16 +1778,22 @@ export default function SettingsPage({
         <section className="card settings-panel">
           <div className="settings-card-header">
             <h3>{tr("Service", "服务")}</h3>
-            <button onClick={() => void refresh()}>{tr("Reload", "重载")}</button>
+            <div className="settings-header-actions">
+              <button type="button" onClick={() => void refresh()}>{tr("Reload", "重载")}</button>
+              <button type="button" className="btn-primary" onClick={() => void saveService()}>
+                {tr("Save Service", "保存服务")}
+              </button>
+            </div>
           </div>
-          <div className="connection-grid settings-connection-grid">
+          <div className="settings-subsection">
+            <h4>{tr("Workspace and logs", "工作区与日志")}</h4>
+          </div>
+          <div className="settings-form-grid">
             <label>
               {tr("User ID", "用户 ID")}
               <input value={userId} onChange={(e) => onConnectionChange({ host, port, userId: e.target.value })} />
             </label>
-          </div>
-          <div className="settings-form-grid">
-            <label className="wide-field">
+            <label>
               {tr("Workspace Base Path", "工作区基础路径")}
               <input value={workspaceBasePath} onChange={(e) => setWorkspaceBasePath(e.target.value)} />
             </label>
@@ -1658,6 +1806,15 @@ export default function SettingsPage({
                 <option value="ERROR">ERROR</option>
               </select>
             </label>
+            <label>
+              {tr("Log Directory", "日志目录")}
+              <input value={logPath} onChange={event => setLogPath(event.target.value)} />
+            </label>
+          </div>
+          <div className="settings-subsection settings-divider">
+            <h4>{tr("Storage and memory", "存储与记忆")}</h4>
+          </div>
+          <div className="settings-form-grid">
             <label>
               {tr("Database Type", "数据库类型")}
               <select value={databaseType} onChange={(e) => setDatabaseType(e.target.value)}>
@@ -1683,8 +1840,16 @@ export default function SettingsPage({
                   {tr("Redis Password", "Redis 密码")}
                   {secretInput(redisPassword, setRedisPassword, ["database", "redis", "password"])}
                 </label>
+                <label>
+                  {tr("Redis connection limit", "Redis 最大连接数")}
+                  <input type="number" min={1} value={redisMaxConnections} onChange={event => setRedisMaxConnections(Number(event.target.value))} />
+                </label>
               </>
             )}
+            {databaseType === "sqlite" && <label>
+              {tr("SQLite database file", "SQLite 数据库文件")}
+              <input value={sqlitePath} onChange={event => setSqlitePath(event.target.value)} />
+            </label>}
             <label>
               {tr("Memory Backend", "记忆后端")}
               <select value={memoryBackend} onChange={(e) => setMemoryBackend(e.target.value)}>
@@ -1697,11 +1862,7 @@ export default function SettingsPage({
               <input type="number" min={1} value={memoryTopK} onChange={(e) => setMemoryTopK(Number(e.target.value || 5))} />
             </label>
           </div>
-          <div className="toolbar-row">
-            <button className="btn-primary" onClick={() => void saveService()}>
-              {tr("Save Service", "保存服务")}
-            </button>
-          </div>
+          {role === "admin" && <AgentConcurrencySettings api={api} tr={tr} />}
         </section>
       )}
 
@@ -1709,7 +1870,11 @@ export default function SettingsPage({
         <section className="card settings-panel">
           <div className="settings-card-header">
             <h3>{tr("Models", "模型")}</h3>
-            <button onClick={() => void refresh()}>{tr("Reload", "重载")}</button>
+            <div className="settings-header-actions">
+              <button type="button" onClick={() => void refresh()}>{tr("Reload", "重载")}</button>
+              <button type="button" className="btn-primary" disabled={modelSave.disabled}
+                onClick={() => void modelSave.run()}>{tr("Save Model", "保存模型")}</button>
+            </div>
           </div>
           <div className="skill-tabs model-tabs">
             <button className={modelTab === "llm" ? "active" : ""} onClick={() => setModelTab("llm")}>
@@ -1802,10 +1967,8 @@ export default function SettingsPage({
                   {tr("Retry Without Response Format On Timeout", "超时时不带 Response Format 重试")}
                 </label>
               </div>
+              {generationForm("llms", selectedModelName)}
               <div className="toolbar-row settings-save-row">
-                <button className="btn-primary" onClick={() => void saveModel()} disabled={!newModelName.trim()}>
-                  {tr("Save", "保存")}
-                </button>
                 <button className="btn-danger" onClick={() => void removeModel()} disabled={!selectedModelName}>
                   {tr("Delete", "删除")}
                 </button>
@@ -1877,10 +2040,8 @@ export default function SettingsPage({
                   {tr("Retry Without Response Format On Timeout", "超时时不带 Response Format 重试")}
                 </label>
               </div>
+              {generationForm("live_models", selectedLiveModelName)}
               <div className="toolbar-row settings-save-row">
-                <button className="btn-primary" onClick={() => void saveLiveModel()} disabled={!newLiveModelName.trim()}>
-                  {tr("Save", "保存")}
-                </button>
                 <button className="btn-danger" onClick={() => void removeLiveModel()} disabled={!selectedLiveModelName}>
                   {tr("Delete", "删除")}
                 </button>
@@ -1916,11 +2077,6 @@ export default function SettingsPage({
                   <input type="number" min={1} value={asrSampleRate} onChange={(e) => setAsrSampleRate(Number(e.target.value || 16000))} />
                 </label>
               </div>
-              <div className="toolbar-row settings-save-row">
-                <button className="btn-primary" onClick={() => void saveAsrModel()}>
-                  {tr("Save ASR", "保存 ASR")}
-                </button>
-              </div>
             </>
           )}
 
@@ -1948,7 +2104,7 @@ export default function SettingsPage({
                   <input value={ttsVoice} onChange={(e) => setTtsVoice(e.target.value)} />
                 </label>
                 <label>
-                  {tr("Format", "格式")}
+                  {tr("Output format", "输出格式")}
                   <input value={ttsFormat} onChange={(e) => setTtsFormat(e.target.value)} />
                 </label>
                 <label>
@@ -1972,11 +2128,7 @@ export default function SettingsPage({
                   <input type="number" step="0.1" value={ttsPitchRate} onChange={(e) => setTtsPitchRate(Number(e.target.value || 0))} />
                 </label>
               </div>
-              <div className="toolbar-row settings-save-row">
-                <button className="btn-primary" onClick={() => void saveTtsModel()}>
-                  {tr("Save TTS", "保存 TTS")}
-                </button>
-              </div>
+              {extraFields(["tts"], audioFields)}
             </>
           )}
 
@@ -2028,11 +2180,7 @@ export default function SettingsPage({
                     <input type="number" min={0} value={embeddingDimensions} onChange={(e) => setEmbeddingDimensions(Number(e.target.value || 0))} />
                   </label>
                 </div>
-                <div className="toolbar-row settings-save-row">
-                  <button className="btn-primary" onClick={() => void saveTextEmbeddingModel()}>
-                    {tr("Save Text Embedding", "保存文本 Embedding")}
-                  </button>
-                </div>
+                {extraFields(["embedding"], providerExtraFields)}
               </div>
           )}
 
@@ -2076,11 +2224,7 @@ export default function SettingsPage({
                     <input type="number" min={1} value={rerankTimeout} onChange={(e) => setRerankTimeout(Number(e.target.value || 60))} />
                   </label>
                 </div>
-                <div className="toolbar-row settings-save-row">
-                  <button className="btn-primary" onClick={() => void saveRerankModel()}>
-                    {tr("Save Rerank", "保存 Rerank")}
-                  </button>
-                </div>
+                {extraFields(["rerank"], providerExtraFields)}
               </div>
           )}
 
@@ -2137,11 +2281,7 @@ export default function SettingsPage({
                     <input type="number" min={1} value={imageEmbeddingTimeout} onChange={(e) => setImageEmbeddingTimeout(Number(e.target.value || 60))} />
                   </label>
                 </div>
-                <div className="toolbar-row settings-save-row">
-                  <button className="btn-primary" onClick={() => void saveImageEmbeddingModel()}>
-                    {tr("Save Image Embedding", "保存图片 Embedding")}
-                  </button>
-                </div>
+                {extraFields(["image"], providerExtraFields)}
               </div>
           )}
 
@@ -2251,11 +2391,6 @@ export default function SettingsPage({
                     </>
                   )}
                 </div>
-                <div className="toolbar-row settings-save-row">
-                  <button className="btn-primary" onClick={() => void saveImageCaptionModel()}>
-                    {tr("Save Image Caption", "保存图片 Caption")}
-                  </button>
-                </div>
               </div>
           )}
         </section>
@@ -2265,7 +2400,12 @@ export default function SettingsPage({
         <section className="card settings-panel">
           <div className="settings-card-header">
             <h3>{tr("Channels", "通道")}</h3>
-            <button onClick={() => void refresh()}>{tr("Reload", "重载")}</button>
+            <div className="settings-header-actions">
+              <button type="button" onClick={() => void refresh()}>{tr("Reload", "重载")}</button>
+              <button type="button" className="btn-primary" onClick={() => void saveChannels()}>
+                {tr("Save Channels", "保存通道")}
+              </button>
+            </div>
           </div>
           <div className="skill-tabs channel-tabs">
             <button className={channelTab === "email" ? "active" : ""} onClick={() => setChannelTab("email")}>
@@ -2350,11 +2490,6 @@ export default function SettingsPage({
             </div>
           )}
 
-          <div className="toolbar-row settings-save-row">
-            <button className="btn-primary" onClick={() => void saveChannels()}>
-              {tr("Save Channels", "保存通道")}
-            </button>
-          </div>
         </section>
       )}
 
@@ -2362,7 +2497,12 @@ export default function SettingsPage({
         <section className="card settings-panel">
           <div className="settings-card-header">
             <h3>{tr("Knowledge Base", "知识库")}</h3>
-            <button onClick={() => void refresh()}>{tr("Reload", "重载")}</button>
+            <div className="settings-header-actions">
+              <button type="button" onClick={() => void refresh()}>{tr("Reload", "重载")}</button>
+              <button type="button" className="btn-primary" onClick={() => void saveKnowledgeBase()}>
+                {tr("Save Knowledge Base", "保存知识库")}
+              </button>
+            </div>
           </div>
           <div className="settings-form-grid">
             <label className="wide-field">
@@ -2427,11 +2567,7 @@ export default function SettingsPage({
               <input type="number" step="0.01" value={kbThreshold} onChange={(e) => setKbThreshold(Number(e.target.value || 0))} />
             </label>
           </div>
-          <div className="toolbar-row settings-save-row">
-            <button className="btn-primary" onClick={() => void saveKnowledgeBase()}>
-              {tr("Save Knowledge Base", "保存知识库")}
-            </button>
-          </div>
+          {extraFields(["knowledge_base"], kbConnectionFields)}
         </section>
       )}
 
@@ -2439,7 +2575,12 @@ export default function SettingsPage({
         <section className="card settings-panel">
           <div className="settings-card-header">
             <h3>{tr("Document Parsing", "文档解析")}</h3>
-            <button onClick={() => void refresh()}>{tr("Reload", "重载")}</button>
+            <div className="settings-header-actions">
+              <button type="button" onClick={() => void refresh()}>{tr("Reload", "重载")}</button>
+              <button type="button" className="btn-primary" onClick={() => void saveDocumentParsing()}>
+                {tr("Save Document Parsing", "保存文档解析")}
+              </button>
+            </div>
           </div>
           <div className="settings-form-grid">
             <label>
@@ -2641,17 +2782,30 @@ export default function SettingsPage({
               <input type="number" min={1} value={docPicWidth} onChange={(e) => setDocPicWidth(Number(e.target.value || 336))} />
             </label>
           </div>
-          <div className="toolbar-row settings-save-row">
-            <button className="btn-primary" onClick={() => void saveDocumentParsing()}>
-              {tr("Save Document Parsing", "保存文档解析")}
-            </button>
+          {extraFields(["document", "parser"], documentParserFields)}
+          {extraFields(["document"], documentFields)}
+          {docParserType === "paddleocr" && extraFields(["document", "parser", "paddleocr"], ocrFields)}
+          <div className="settings-subsection settings-divider">
+            <div className="settings-section-header">
+              <h4>{tr("Office preview", "Office 文件预览")}</h4>
+              <div className="settings-header-actions">
+                <button type="button" className="btn-primary" onClick={() => void saveExtras("office_preview", officeFields,
+                  tr("Office preview settings saved", "Office 预览设置已保存"))}>{tr("Save", "保存")}</button>
+              </div>
+            </div>
+            {extraFields(["office_preview"], officeFields)}
           </div>
         </section>
       )}
 
       {activeTab === "theme" && (
         <section className="card settings-panel">
-          <h3>{tr("Theme", "主题")}</h3>
+          <div className="settings-card-header">
+            <h3>{tr("Theme", "主题")}</h3>
+            <div className="settings-header-actions">
+              <button type="button" className="btn-primary" onClick={() => void saveTheme()}>{tr("Save Theme", "保存主题")}</button>
+            </div>
+          </div>
           <div className="settings-form-grid">
             <div className="wide-field theme-preset-panel">
               <span>{tr("Theme Modes", "主题模式")}</span>
@@ -2687,16 +2841,9 @@ export default function SettingsPage({
               </div>
             </div>
           </div>
-          <div className="toolbar-row">
-            <button className="btn-primary" onClick={() => void saveTheme()}>
-              {tr("Save Theme", "保存主题")}
-            </button>
-          </div>
         </section>
       )}
 
-      {error && <p className="error-text">{error}</p>}
-      {notice && <p className="ok-text">{notice}</p>}
     </div>
   );
 }

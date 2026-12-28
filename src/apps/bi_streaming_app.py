@@ -3,12 +3,13 @@ import base64
 import asyncio
 import threading
 import time
+from contextlib import closing
 from datetime import datetime
-from queue import Queue
 import queue
-import traceback
+from queue import Queue
 from fastapi import WebSocket
 from src.agent.agents_manager import AgentsManager
+from src.agent.chat_routing import AUTO_AGENT, chat_mention, requested_name
 from src.agent.runtime.usage import record_agent_invocation
 from starlette.websockets import WebSocketState
 
@@ -17,33 +18,31 @@ from src.apps.constants import (
     ASR_FINAL_DEDUP_WINDOW_SECONDS,
     RESPONSE_QUEUE_MAXSIZE,
 )
-from src.common.messages import AppRequestMessage, ChunkMessage, AppResponseMessage
+from src.common.messages import AppRequestMessage, ChunkMessage, AppResponseMessage, Message
 from src.common.constants import EOS
 
-from src.audio.audio_message import AsrOutputMessage
-from src.common import logger, AppState, EventMessages
-from src.common.session_store import append_session_message
+from src.common import logger, EventMessages
+from src.common.session_store import append_session_message, read_session_record
 
 from src.apps.base_app import BaseApp
-from src.apps.tts_text import TtsTextStreamFilter, strip_markdown_for_tts
+from src.apps.tts_text import TtsTextStreamFilter
 from src.audio import AudioClientFactory
 
 
 class BiStreamingApp(BaseApp):
     def __init__(self, ws: WebSocket):
         super().__init__()
+        self._closed = False
+        self._close_started = False
+        self.generating = False
         self._turn_lock = threading.Lock()
         self._current_turn_id = 0
         self._tts_client_id_counter = 0
         self._active_tts_client_id = 0
-        self.tts = self._get_tts_client(self._tts_client_overrides())
-        self.tts.start()
-            
-        self.asr = self._get_asr_client({"language": ASR_AUTO_LANGUAGE})
-        self.asr.start()
-
         self.timeout = 0.01
         self.agent = None
+        self._agent_binding = None
+        self._sandbox_agent = False
         self.history = []
         self.client_ws = ws
        
@@ -53,15 +52,17 @@ class BiStreamingApp(BaseApp):
         self._last_accepted_asr_time = 0.0
         self._tts_response_active = False
 
+        self.tts = self._get_tts_client(self._tts_client_overrides())
+        self.tts.start()
+        self.asr = self._get_asr_client({"language": ASR_AUTO_LANGUAGE})
+        self.asr.start()
+
         self.generate_thread = threading.Thread(
             target=self._generate_loop,
             name="BiStreamingAppGenerateLoop",
             daemon=True,
         )
         self.generate_thread.start()
-        self.generating = False
-        self._closed = False
-        self._close_started = False
 
     def _get_tts_client(self, tts_config_overrides=None):
         with getattr(self, "_turn_lock", threading.Lock()):
@@ -150,15 +151,17 @@ class BiStreamingApp(BaseApp):
 
 
     def on_asr_message(self, message):
+        if getattr(self, "_closed", False):
+            return
         if message.result_type == "final" and self.should_interrupt(message=message):
             if self._is_duplicate_asr_final(message.text):
-                logger.info("ASR duplicate final ignored: %s", message.text)
+                logger.info("ASR duplicate final ignored")
                 return
 
             is_active_response = self._has_active_response()
             turn_id = self._next_turn_id()
             if is_active_response:
-                logger.info("ASR final result received, interrupting TTS and generation event {}".format(message.text))
+                logger.info("ASR final result interrupted the previous response")
 
                 self.generating = False
                 self._tts_response_active = False
@@ -179,15 +182,16 @@ class BiStreamingApp(BaseApp):
                 chunk_message=chunk,
             )
             self.response_queue.put(resp_msg)
-            append_session_message(
-                user_id=self.user_id or "",
-                session_id=self.session or "",
-                role="user",
-                content=message.text,
-                agent_name="asr",
-                source="bi_streaming_app",
-                record_type="asr_text",
-            )
+            if not getattr(self, "_sandbox_agent", False):
+                append_session_message(
+                    user_id=self.user_id or "",
+                    session_id=self.session or "",
+                    role="user",
+                    content=message.text,
+                    agent_name="asr",
+                    source="bi_streaming_app",
+                    record_type="asr_text",
+                )
 
             if is_active_response:
                 chunk_ev = ChunkMessage(
@@ -227,7 +231,7 @@ class BiStreamingApp(BaseApp):
             resp_msg = AppResponseMessage(
                 user_id=self.user_id or "",
                 session_id=self.session or "",
-                agent_name=(self.agent.name if self.agent else "tts"),
+                agent_name=(self.agent.name if self.agent else getattr(self, "agent_name", "tts")),
                 chunk_message=chunk,
             )
             self.response_queue.put(resp_msg)
@@ -287,7 +291,47 @@ class BiStreamingApp(BaseApp):
                     logger.warning("BiStreamingApp generate thread did not exit within 2 seconds")
         logger.info("BiStreamingApp closed")
     
+    def _sandbox_chunks(self, request, turn_id):
+        from src.agent.runtime.service import run_service
+
+        def stopped():
+            return self._closed or not self._is_current_turn(turn_id)
+
+        if stopped():
+            return
+        user = request.user_id
+        session = read_session_record(user_id=user, session_id=request.session_id) or {}
+        request.history = session.get("messages", [])[-100:]
+        if stopped():
+            return
+        run = run_service.start(request)
+        run_id = run["id"]
+        finished = False
+        try:
+            for raw in run_service.stream(user, run_id, stopped=stopped):
+                if not raw.strip():
+                    continue
+                event = json.loads(raw)
+                if event.get("type") == "chunk":
+                    response = AppResponseMessage.model_validate(event["chunk"])
+                    yield response.chunk_message.model_copy(update={"agent_name": response.agent_name})
+                elif event.get("type") == "status":
+                    finished = True
+                    if event.get("status") == "failed":
+                        raise RuntimeError("Voice tool turn failed")
+        finally:
+            if not finished:
+                run_service.cancel(user, run_id)
+            # An interrupted turn still owns the session until the worker exits.
+            if not self._closed:
+                deadline = time.monotonic() + 5
+                while not self._closed and time.monotonic() < deadline:
+                    if run_service.get(user, run_id)["worker_done"]:
+                        break
+                    time.sleep(0.05)
+
     def generate(self):
+        sandbox = False
         try:
             queue_item = self.asr_text_queue.get(timeout=self.timeout)
             if isinstance(queue_item, tuple) and len(queue_item) == 2:
@@ -298,65 +342,109 @@ class BiStreamingApp(BaseApp):
             if not self._is_current_turn(turn_id):
                 logger.info("Skipping stale ASR query for turn_id=%s current_turn_id=%s", turn_id, self._current_turn_id)
                 return
-            append_session_message(
-                user_id=self.user_id or "",
-                session_id=self.session or "",
-                role="user",
-                content=query,
-                agent_name=self.agent.name if self.agent else "agent",
-                source="bi_streaming_app",
-                record_type="user_text",
-            )
-            record_agent_invocation(self.agent, user_turn=True)
-            results_generator = self.agent.generate(query=query, history=self.history)
-            self.generating = True
-            tts_text_filter = TtsTextStreamFilter()
-            for chunk_message in results_generator:
-                if not self.generating or not self._is_current_turn(turn_id):
-                    break
-                chunk_content = chunk_message.content
-                if not chunk_content:
-                    continue
-                # Wrap agent chunk into AppResponseMessage for the client
-                try:
-                    resp = AppResponseMessage(
-                        user_id=self.user_id or "",
-                        session_id=self.session or "",
-                        agent_name=self.agent.name if self.agent else "agent",
-                        chunk_message=chunk_message,
-                    )
-                    logger.debug(f"Generated chunk: {resp}")
-                    if self._is_current_turn(turn_id):
-                        self.response_queue.put(resp)
-                except Exception:
-                    # fallback to raw chunk
-                    logger.error(f"Failed to wrap chunk into AppResponseMessage, sending raw chunk. Error: {traceback.format_exc()}")
-
-                if not self._is_current_turn(turn_id):
-                    break
-                if not self.tts.is_running():
-                    self.tts.start()
-               
-                if chunk_message.chunk_type == "final_chunk" and chunk_message.data_type == "text":
-                    tts_text = tts_text_filter.feed(chunk_content)
-                    if not tts_text:
-                        continue
-                    tts_message = self._tts_input_message(tts_text, chunk_message.emotion)
-                    if self._is_current_turn(turn_id):
-                        self._tts_response_active = True
-                        self.tts.synthesize([tts_message])
-            tts_text = tts_text_filter.finish()
-            if tts_text and self._is_current_turn(turn_id):
-                if not self.tts.is_running():
-                    self.tts.start()
-                self._tts_response_active = True
-                self.tts.synthesize([self._tts_input_message(tts_text)])
-                
-
+            mention, _ = chat_mention(query)
+            sandbox = getattr(self, "_sandbox_agent", False) or bool(mention)
+            name = (AUTO_AGENT if mention else self.agent_name) if sandbox else self.agent.name if self.agent else "agent"
+            if sandbox:
+                request = AppRequestMessage(
+                    user_id=self.user_id, session_id=self.session, agent_name=name,
+                    message=Message(text=query), agent_args=self.agent_args,
+                )
+                with closing(self._sandbox_chunks(request, turn_id)) as chunks:
+                    self._deliver_reply(chunks, name, turn_id, flush_tts=True)
+            elif self.agent is not None:
+                append_session_message(
+                    user_id=self.user_id or "",
+                    session_id=self.session or "",
+                    role="user",
+                    content=query,
+                    agent_name=name,
+                    source="bi_streaming_app",
+                    record_type="user_text",
+                )
+                record_agent_invocation(self.agent, user_turn=True)
+                self._deliver_reply(self.agent.generate(query=query, history=self.history), name, turn_id)
         except queue.Empty:
-            pass
-        except Exception as e:
-            logger.info(f"BiStreamingApp generate error: {e} {traceback.format_exc()}")
+            return
+        except Exception as exc:
+            if sandbox and not self._closed and self._is_current_turn(turn_id):
+                logger.warning("Sandbox voice turn failed (%s)", type(exc).__name__)
+                self._send_turn_chunk(ChunkMessage(
+                    chunk_type="final_chunk", data_type="event",
+                    content="VOICE_TOOL_TURN_FAILED", time=str(datetime.now()),
+                ), name, turn_id)
+            elif not sandbox:
+                logger.info("BiStreamingApp generate error: %s", exc, exc_info=True)
+
+    def _send_turn_chunk(self, chunk, name, turn_id):
+        response = AppResponseMessage(
+            user_id=self.user_id or "", session_id=self.session or "",
+            agent_name=name, chunk_message=chunk,
+        )
+        while not getattr(self, "_closed", False) and self._is_current_turn(turn_id):
+            try:
+                self.response_queue.put(response, timeout=0.1)
+                return
+            except queue.Full:
+                continue
+
+    def _deliver_reply(self, chunks, name, turn_id, *, flush_tts=False):
+        if not self._is_current_turn(turn_id) or getattr(self, "_closed", False):
+            return
+        self.generating = True
+        tts_text_filter = TtsTextStreamFilter()
+        try:
+            for chunk in chunks:
+                if not self.generating or not self._is_current_turn(turn_id):
+                    return
+                if not chunk.content:
+                    continue
+                self._send_turn_chunk(chunk, chunk.agent_name or name, turn_id)
+                if chunk.chunk_type == "final_chunk" and chunk.data_type == "text":
+                    text = tts_text_filter.feed(chunk.content)
+                    if text and self._is_current_turn(turn_id):
+                        self._speak(text, chunk.emotion)
+            if self.generating and self._is_current_turn(turn_id):
+                text = tts_text_filter.finish()
+                if text:
+                    self._speak(text)
+                if flush_tts and self._tts_response_active:
+                    self.tts.synthesize([EOS])
+        finally:
+            if self._is_current_turn(turn_id):
+                self.generating = False
+
+    def _speak(self, text, emotion=None):
+        if not self.tts.is_running():
+            self.tts.start()
+        self._tts_response_active = True
+        self.tts.synthesize([self._tts_input_message(text, emotion)])
+
+    def _bind_agent(self, language_changed):
+        from src.agent import vm
+        from src.agent.vm.routing import is_local_qa, require_chat_tools
+
+        binding = (self.user_id, self.session, self.agent_name)
+        if binding == self._agent_binding and not language_changed:
+            return
+        sandbox = self.agent_name == AUTO_AGENT
+        manager = None if sandbox else AgentsManager(user_id=self.user_id)
+        if manager is not None and vm.required(self.user_id):
+            config = manager.load_agent_config(self.agent_name)
+            if not config:
+                raise ValueError("Agent configuration not found")
+            kind = config.get("agent_class")
+            sandbox = not is_local_qa(config, manager._agentsDict.get(kind))
+            if sandbox:
+                require_chat_tools(self.user_id)
+        if self._agent_binding is not None and binding != self._agent_binding:
+            self._next_turn_id()
+            self.generating = False
+        self.agent = None if sandbox else manager.load_agent(
+            agent_name=self.agent_name, user_id=self.user_id, session_id=self.session, args=self.agent_args,
+        )
+        self._sandbox_agent = sandbox
+        self._agent_binding = binding
 
     async def listen(self):
         try:
@@ -383,9 +471,8 @@ class BiStreamingApp(BaseApp):
                         # record user/session for responses
                         language_changed = False
                         try:
-                            self.user_id = self._resolve_user_id(app_message.user_id)
                             self.session = self._resolve_session_id(app_message.session_id)
-                            self.agent_name = self._resolve_agent_name(app_message.agent_name)
+                            self.agent_name = requested_name(app_message.agent_name)
                             previous_agent_language = self.agent_args.get("language")
                             self.agent_args = app_message.merged_agent_args()
                             if app_message.agent_args and "language" in app_message.agent_args:
@@ -398,19 +485,7 @@ class BiStreamingApp(BaseApp):
                         except Exception:
                             pass
                         
-                        if self.agent_name and (
-                            self.agent is None
-                            or self.agent.name != self.agent_name
-                            or language_changed
-                        ):
-                            logger.info(f"BiStreamingApp loading agent: {self.agent_name}")
-                            self.agent = AgentsManager(user_id=self.user_id).load_agent(
-                                agent_name=self.agent_name,
-                                user_id=self.user_id,
-                                session_id=self.session,
-                                args=self.agent_args,
-                            )
-                            logger.info(f"BiStreamingApp loaded agent: {self.agent_name}")
+                        self._bind_agent(language_changed)
                         
                         # Handle Input Audio
                         if app_message.message:
@@ -437,14 +512,14 @@ class BiStreamingApp(BaseApp):
 
                     except json.JSONDecodeError:
                         # Fallback for plain text messages (legacy or special commands)
-                        logger.error(f"Failed to decode JSON message: {text_message}")
+                        logger.error("Failed to decode a voice call request")
                     except PermissionError:
                         from src.agent import vm
                         if not vm.required():
                             raise
                         self._closed = True
                         self.generating = False
-                        await self.client_ws.close(code=4403, reason="Tool-enabled streaming Agents require VM chat")
+                        await self.client_ws.close(code=4403, reason="Tool execution is not available")
 
         except asyncio.CancelledError:
             return

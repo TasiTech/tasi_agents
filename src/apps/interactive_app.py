@@ -11,6 +11,7 @@ from src.common.messages import AppRequestMessage, ChunkMessage, AppResponseMess
 from src.agent.agents_manager import AgentsManager
 from src.agent.runtime.usage import record_agent_invocation
 from src.agent.tools.workspace_paths import get_user_workspace_root
+from src.audio.audio_converter import strip_wav_header as _strip_wav_header
 from src.apps.base_app import BaseApp
 from src.apps.constants import ASR_AUTO_LANGUAGE, RESPONSE_QUEUE_MAXSIZE
 from src.apps.tts_text import TtsTextStreamFilter, strip_markdown_for_tts
@@ -31,25 +32,9 @@ def _session_domain_from_args(agent_args: dict | None) -> str:
     return str(value or "").strip()
 
 
-def _strip_wav_header(audio_bytes: bytes) -> bytes:
-    if len(audio_bytes) < 44 or audio_bytes[:4] != b"RIFF" or audio_bytes[8:12] != b"WAVE":
-        return audio_bytes
-
-    index = 12
-    while index + 8 <= len(audio_bytes):
-        chunk_id = audio_bytes[index : index + 4]
-        chunk_size = int.from_bytes(audio_bytes[index + 4 : index + 8], "little", signed=False)
-        data_start = index + 8
-        if chunk_id == b"data":
-            return audio_bytes[data_start : data_start + chunk_size]
-        index = data_start + chunk_size
-        if index % 2 == 1:
-            index += 1
-
-    return audio_bytes[44:]
-
-
 class InteractiveApp(BaseApp):
+    personalize = False
+
     def __init__(self, req: AppRequestMessage = None, *, resolved_config: dict | None = None):
         super().__init__()
         self.timeout = 0.001
@@ -243,12 +228,23 @@ class InteractiveApp(BaseApp):
         return _generate_with_images()
 
     def generate(self, query, images=None):
+        from src.agent.runtime.personalization import preference_scope, turn_preferences
+
+        preferences = None
+        if self.personalize:
+            preferences = turn_preferences(self.user_id, query, self.agent_args.get("language"),
+                                           session_id=self.session)
+        with preference_scope(self.user_id, preferences):
+            self._generate_reply(query, images)
+
+    def _generate_reply(self, query, images=None):
         try:
             logger.info(f"InteractiveApp received query: {query}")
             if self.agent is None:
                 raise RuntimeError(
                     f"Agent '{self.agent_name}' failed to load. Check the llms section in config.yaml."
                 )
+            attachments = getattr(self, "input_attachments", None)
             append_session_message(
                 user_id=self.user_id,
                 session_id=self.session,
@@ -257,6 +253,7 @@ class InteractiveApp(BaseApp):
                 agent_name=self.agent.name if self.agent else self.agent_name,
                 source="interactive_app",
                 record_type="user_text",
+                extra={"attachments": attachments} if attachments else None,
             )
             if not getattr(self, "_background_usage_recorded", False):
                 record_agent_invocation(self.agent, user_turn=True)
@@ -272,6 +269,16 @@ class InteractiveApp(BaseApp):
                 #)
                 chunk_content = chunk_message.content
                 if not chunk_content:
+                    continue
+
+                if chunk_message.data_type == "followup_turn":
+                    text = self.steering.deliver(chunk_content)
+                    append_session_message(user_id=self.user_id, session_id=self.session, role="user",
+                                           content=text, agent_name=self.agent.name,
+                                           source="live_input", record_type="user_text")
+                    self.response_queue.put(AppResponseMessage(user_id=self.user_id, session_id=self.session,
+                        agent_name=self.agent.name, chunk_message=chunk_message.model_copy(update={"content": text})))
+                    tts_text_filter = TtsTextStreamFilter()
                     continue
 
                 if chunk_message.chunk_type == "intermediate_chunk":

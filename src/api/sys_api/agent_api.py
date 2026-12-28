@@ -1,7 +1,11 @@
 import asyncio
 import json
 import uuid
-from typing import Annotated, Any, Dict, List, Optional
+from collections import OrderedDict
+from pathlib import Path
+from threading import Lock
+from time import monotonic
+from typing import Annotated, Any, Dict, List, Literal, Optional
 from fastapi import File, Form, HTTPException, UploadFile, status
 from pydantic import BaseModel
 from src.api.base_api import BaseRequest, BaseResponse, raise_http_exception
@@ -9,6 +13,8 @@ from src.api.settings_security import preserve_secrets, redact_config
 from src.common.constants import *
 from src.common import logger
 from src.agent.tools.tools_manager import ToolsManager
+from src.agent.tools.skills_manager import SkillsManager
+from src.agent.tools.workspace_paths import get_builtin_resource_path, get_user_skills_path
 from src.agent.agents_manager import AgentsManager
 from src.agent import vm
 from src.agent.vm.routing import ToolStatus, chat_tool_status, is_local_qa
@@ -67,6 +73,8 @@ class GetToolsResponse(BaseResponse):
 class UpdateMcpConfigsRequest(BaseRequest):
     mcp_configs: Dict[str, Any]
     refresh_only: bool = False
+    service_name: str | None = None
+    clear_fields: list[Literal["args", "env", "headers"]] = []
 
 class DeleteMcpsRequest(BaseRequest):
     mcp_name: str
@@ -101,8 +109,6 @@ def _coerce_optional_int_setting(
     min_value: int,
     max_value: int,
 ) -> Optional[int]:
-    if key not in settings:
-        return None
     value = settings.get(key)
     if value is None:
         return None
@@ -122,8 +128,6 @@ def _coerce_optional_float_setting(
     min_value: float,
     max_value: float,
 ) -> Optional[float]:
-    if key not in settings:
-        return None
     value = settings.get(key)
     if value is None:
         return None
@@ -218,12 +222,9 @@ def _extract_json_object(text: str) -> Dict[str, Any]:
         raise ValueError("workflow designer did not return a JSON object")
     candidate = stripped[start : end + 1]
     try:
-        parsed = json.loads(candidate)
+        return json.loads(candidate)
     except json.JSONDecodeError:
-        parsed = json.loads(_escape_json_string_control_chars(candidate))
-    if not isinstance(parsed, dict):
-        raise ValueError("workflow designer JSON must be an object")
-    return parsed
+        return json.loads(_escape_json_string_control_chars(candidate))
 
 
 def _escape_json_string_control_chars(text: str) -> str:
@@ -294,7 +295,7 @@ async def get_agents_api(user_id: str):
                 if not (config.get("internal") or config.get("hidden_from_chat"))
                 and is_local_qa(config, AgentsManager._agentsDict.get(str(config.get("agent_class"))))
             ]
-            availability = ChatAvailability(tool_status=chat_tool_status(user_id), qa_agents=qa_agents)
+            availability = ChatAvailability(tool_status=await asyncio.to_thread(chat_tool_status, user_id), qa_agents=qa_agents)
         return GetAgentsResponse(agents=redact_config(configs), chat_availability=availability,
                                  result_code=AgentOperatorResultCode.AGENT_RESULT_CODE_SUCCESS,
                                  result_message="Success")
@@ -425,7 +426,7 @@ async def update_agent_settings_api(req: Annotated[UpdateAgentSettingsRequest, "
             raise_http_exception(AgentOperatorResultCode.AGENT_RESULT_CODE_NOT_CONFIGURED, f"Agent {req.agent_name} not found", status_code=status.HTTP_404_NOT_FOUND)
         patch = _normalize_agent_settings_patch(req.settings or {})
         next_config = _apply_agent_settings_patch(agent_config, patch)
-        manager.save_agent(next_config, req.agent_name)
+        manager.save_agent(next_config, req.agent_name, _replace=True)
         saved_config = manager.load_agent_config(str(next_config.get("name") or req.agent_name)) or next_config
         return AgentSettingsResponse(
             agent_name=str(saved_config.get("name") or req.agent_name),
@@ -448,9 +449,9 @@ async def get_mcps_api(user_id: str):
     # 实现获取Mcps的逻辑
     try:
         from src.agent.vm.mcp_demo import demo_connections, matches_example
+        from src.agent.tools.mcps_manager import read_account_mcp_config
 
-        manager = ToolsManager.get_instance(user_id=user_id)
-        mcp_configs = manager.load_mcp_configs()
+        mcp_configs = await asyncio.to_thread(read_account_mcp_config, user_id)
         servers = mcp_configs.get("mcp_servers") or {}
         connections = [
             {**example, "matches_saved_config": matches_example(example, servers.get(example["name"]))}
@@ -470,7 +471,6 @@ async def get_tools_api(user_id: str):
             except PermissionError:
                 return GetToolsResponse(tools=[], mcp_disabled=True, result_code=AgentOperatorResultCode.AGENT_RESULT_CODE_SUCCESS,
                                         result_message="Tool execution is disabled for this account")
-            from pathlib import Path
             from src.agent.vm.tool_catalog import tools as guest_tools
             loaded_tools = guest_tools(Path.cwd())
         else:
@@ -479,7 +479,7 @@ async def get_tools_api(user_id: str):
         from src.agent.vm.mcp_catalog import saved_tools
         issues = {}
         if virtual:
-            loaded_tools.extend(saved_tools(user_id, issues=issues))
+            loaded_tools.extend(await asyncio.to_thread(saved_tools, user_id, issues=issues))
         else:
             loaded_tools.extend(getattr(manager, "mcp_tools", []))
             issues = dict(getattr(getattr(manager, "mcps_manager", None), "discovery_issues", {}))
@@ -516,19 +516,44 @@ async def update_mcp_configs_api(req: Annotated[UpdateMcpConfigsRequest, "Update
     try:
         from src.agent.tools.mcp_oauth import profiles
 
-        if set(req.mcp_configs.get("mcp_servers") or {}) & profiles().keys():
+        incoming = req.mcp_configs.get("mcp_servers") or {}
+        if not isinstance(incoming, dict):
+            raise HTTPException(422, "Invalid MCP configuration")
+        if incoming.keys() & profiles().keys():
             raise ValueError("OAuth connection names are reserved by deployment configuration")
         manager = ToolsManager.get_instance(user_id=req.user_id)
         changed = None
         if not req.refresh_only:
             current = manager.load_mcp_configs()
-            saved = preserve_secrets(req.mcp_configs, current)
             previous = current.get("mcp_servers") or {}
-            servers = saved.get("mcp_servers") or {}
-            if not isinstance(servers, dict):
-                raise ValueError("Invalid MCP configuration")
-            from src.agent.vm.mcp_runtime import tls_verification
-            for config in servers.values():
+            from src.agent.vm.mcp_runtime import tls_verification, transport
+            name = req.service_name
+            if name is not None:
+                if incoming.keys() != {name} or not isinstance(incoming[name], dict):
+                    raise HTTPException(422, "Invalid MCP service edit")
+                if name not in previous:
+                    raise HTTPException(404, "MCP service no longer exists")
+                existing = previous[name]
+                patch = incoming[name]
+                config = preserve_secrets({**existing, **patch}, existing)
+                for field in ("env", "headers"):
+                    if patch.get(field):
+                        config[field] = patch[field]
+                if transport(config) == "stdio":
+                    obsolete = ("url", "headers", "ssl_verify", "ca_cert")
+                else:
+                    obsolete = ("command", "args", "env")
+                for field in (*obsolete, *req.clear_fields):
+                    config.pop(field, None)
+                servers = {**previous, name: config}
+                saved = {**current, "mcp_servers": servers}
+                edited = [config]
+                changed = {name}
+            else:
+                saved = preserve_secrets(req.mcp_configs, current)
+                servers = saved.get("mcp_servers") or {}
+                edited = servers.values()
+            for config in edited:
                 if not isinstance(config, dict):
                     raise HTTPException(422, "Invalid MCP configuration")
                 # Redacted certificate placeholders retain the saved PEM only in custom mode.
@@ -538,7 +563,7 @@ async def update_mcp_configs_api(req: Annotated[UpdateMcpConfigsRequest, "Update
                     tls_verification(config)
                 except ValueError:
                     raise HTTPException(422, "Invalid MCP TLS settings or certificate") from None
-            if previous != servers:
+            if name is None and previous != servers:
                 changed = {key for key, value in servers.items() if previous.get(key) != value}
             manager.update_mcp_config(saved)
         if vm.required(req.user_id):
@@ -559,13 +584,50 @@ async def update_mcp_configs_api(req: Annotated[UpdateMcpConfigsRequest, "Update
 
 #************************************************functions api************************************************
 #************************************************skills api************************************************
-async def get_skills_api(user_id: str):
-    # 实现获取技能的逻辑
+_SKILL_CATALOG_TTL = 15.0
+_SKILL_CATALOG_CACHE_LIMIT = 16
+_skill_catalog_cache: OrderedDict[
+    tuple[str, Optional[Path], Path], tuple[float, Dict[str, Dict[str, Any]]]
+] = OrderedDict()
+_skill_catalog_lock = Lock()
+_skill_catalog_revision = 0
+
+
+def _invalidate_skill_catalog(user_id: str) -> None:
+    global _skill_catalog_revision
+    with _skill_catalog_lock:
+        # An in-flight list must not publish a snapshot taken before this write.
+        _skill_catalog_revision += 1
+        for key in tuple(_skill_catalog_cache):
+            if key[0] == user_id:
+                del _skill_catalog_cache[key]
+
+
+def _read_skill_catalog(user_id: str, *, refresh: bool = False) -> Dict[str, Dict[str, Any]]:
+    key = (user_id, get_user_skills_path(user_id), get_builtin_resource_path("skills"))
+    with _skill_catalog_lock:
+        saved = _skill_catalog_cache.get(key)
+        if not refresh and saved and saved[0] > monotonic():
+            _skill_catalog_cache.move_to_end(key)
+            return saved[1]
+        _skill_catalog_cache.pop(key, None)
+        revision = _skill_catalog_revision
+
+    details = SkillsManager(user_id=user_id, catalog_only=True).get_skills_details()
+    manifest_length = sum(len(detail["skill_md"]) for detail in details.values())
+    with _skill_catalog_lock:
+        if revision == _skill_catalog_revision and manifest_length <= 1024 * 1024:
+            _skill_catalog_cache[key] = (monotonic() + _SKILL_CATALOG_TTL, details)
+            _skill_catalog_cache.move_to_end(key)
+            if len(_skill_catalog_cache) > _SKILL_CATALOG_CACHE_LIMIT:
+                _skill_catalog_cache.popitem(last=False)
+    return details
+
+
+async def get_skills_api(user_id: str, refresh: bool = False):
     try:
-        manager = ToolsManager.get_instance(user_id=user_id)
-        skill_details = manager.get_skills_details()
-        skills = manager.get_skill_display_names()
-        return GetSkillsResponse(skills=skills, skill_details=skill_details, result_code=AgentOperatorResultCode.AGENT_RESULT_CODE_SUCCESS, result_message="Success")
+        skill_details = await asyncio.to_thread(_read_skill_catalog, user_id, refresh=refresh)
+        return GetSkillsResponse(skills=list(skill_details), skill_details=skill_details, result_code=AgentOperatorResultCode.AGENT_RESULT_CODE_SUCCESS, result_message="Success")
     except Exception as e:
         raise_http_exception(AgentOperatorResultCode.AGENT_RESULT_CODE_LIST_FAILED, f"Failed to get skills: {e}", status_code=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
@@ -574,6 +636,7 @@ async def delete_skills_api(req: Annotated[DeleteSkillsRequest, "DeleteSkillsReq
         manager = ToolsManager.get_instance(user_id=req.user_id)
         deleted = manager.delete_skill(req.skill_dir)
         if deleted:
+            _invalidate_skill_catalog(req.user_id)
             return BaseResponse(result_code=AgentOperatorResultCode.AGENT_RESULT_CODE_SUCCESS, result_message="Skill deleted successfully")
         raise_http_exception(AgentOperatorResultCode.AGENT_RESULT_CODE_DELETE_FAILED, f"Skill {req.skill_dir} not found")
     except HTTPException:
@@ -602,7 +665,10 @@ async def upload_skills_api(data: Annotated[str, Form(...)], files: List[UploadF
             if len(file_buffer) > limit:
                 raise HTTPException(413, "A skill archive may be at most 64 MiB")
             # Web uploads are data. Dependency installation belongs inside the user's session.
-            upload_result = manager.upload_skill_archive(file_name, file_buffer, install_dependencies=actor is None)
+            try:
+                upload_result = manager.upload_skill_archive(file_name, file_buffer, install_dependencies=actor is None)
+            finally:
+                _invalidate_skill_catalog(owner)
             for skill_name in upload_result.get("uploaded_skills", []):
                 if skill_name not in uploaded_skills:
                     uploaded_skills.append(skill_name)

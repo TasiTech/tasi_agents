@@ -217,9 +217,12 @@ def metered_completion(agent, *, stream, **kwargs):
     from src.common import logger
     from src.agent.tools.workspace_paths import get_workspace_base_path
     from .context import check_agent_run
+    from .personalization import apply_preferences
 
     user = getattr(agent, "user_id", "")
     check_agent_run(agent)
+    if "messages" in kwargs:
+        kwargs["messages"] = apply_preferences(user, kwargs["messages"])
     if not user or get_workspace_base_path() is None:
         return agent.llm_provider.chat_completion(stream=stream, **kwargs)
 

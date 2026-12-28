@@ -13,16 +13,19 @@ class UsageQuota(BaseModel):
     monthly_tokens: int | None = Field(default=None, strict=True, ge=0, le=1_000_000_000)
 
 
-class RuntimeSettings(BaseModel):
+class RunConcurrency(BaseModel):
     model_config = ConfigDict(extra="forbid")
+    max_live_runs: int = Field(default=32, ge=1, le=128)
+    max_live_runs_per_user: int = Field(default=4, ge=1, le=16)
+
+
+class RuntimeSettings(RunConcurrency):
     approval_mode: Literal["off", "writes", "all"] = "off"
     allow: list[str] = Field(default_factory=list, max_length=64)
     ask: list[str] = Field(default_factory=list, max_length=64)
     deny: list[str] = Field(default_factory=list, max_length=64)
     approval_timeout_seconds: int = Field(default=900, ge=10, le=3600)
     max_run_seconds: int = Field(default=3600, ge=30, le=14400)
-    max_live_runs: int = Field(default=32, ge=1, le=128)
-    max_live_runs_per_user: int = Field(default=4, ge=1, le=16)
     max_events: int = Field(default=20000, ge=100, le=100000)
     max_event_mb: int = Field(default=32, ge=1, le=256)
     deferred_tools_enabled: bool = True

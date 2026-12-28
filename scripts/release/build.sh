@@ -869,7 +869,7 @@ else
     deps_args=("${EXECUTION_BUILD_ARGS[@]}")
     if [[ "$OFFLINE_SANDBOX" == true ]]; then deps_args=("${DOCKER_BUILD_COMMON_ARGS[@]}"); fi
     retry 3 docker build "${deps_args[@]}" --build-arg "API_IMAGE=$API_IMAGE" \
-      -f "$ROOT_DIR/docker/Dockerfile.execution-deps" -t "$EXECUTION_DEPS_IMAGE" "$ROOT_DIR/docker"
+      -f "$ROOT_DIR/docker/Dockerfile.execution-deps" -t "$EXECUTION_DEPS_IMAGE" "$ROOT_DIR"
     retry 3 docker build "${EXECUTION_BUILD_ARGS[@]}" --build-arg "DEPS_IMAGE=$EXECUTION_DEPS_IMAGE" \
       -f "$ROOT_DIR/docker/Dockerfile.execution-worker" -t "$WORKER_IMAGE" "$ROOT_DIR"
     retry 3 docker build "${EXECUTION_BUILD_ARGS[@]}" \
@@ -940,11 +940,12 @@ fi
 
 echo "==> Copying installer files"
 cp "${ROOT_DIR}/docker/docker-compose.package.yml" "${PACKAGE_DIR}/docker-compose.yml"
+cp "${ROOT_DIR}/docker/docker-compose.onlyoffice.yml" "${PACKAGE_DIR}/docker-compose.onlyoffice.yml"
 cp "${ROOT_DIR}/docker/docker-compose.package.webui-tls.yml" "${PACKAGE_DIR}/docker-compose.webui-tls.yml"
 cp "${ROOT_DIR}/docker/docker-compose.sandbox.yml" "${PACKAGE_DIR}/docker-compose.sandbox.yml"
 cp "${ROOT_DIR}/scripts/release/docker-compose.vm.yml" "${PACKAGE_DIR}/docker-compose.vm.yml"
 mkdir -p "${PACKAGE_DIR}/docs" "${PACKAGE_DIR}/scripts/vm"
-cp "${ROOT_DIR}"/docs/{vm_release,vm_guest,vm_node,vm_packages}.md "${PACKAGE_DIR}/docs/"
+cp "${ROOT_DIR}"/docs/{vm_release,vm_guest,vm_node,vm_packages,onlyoffice}.md "${PACKAGE_DIR}/docs/"
 if [ "$INCLUDE_DOCKER_SANDBOX" = true ]; then
   cp "$ROOT_DIR/docs/docker_execution.md" "$PACKAGE_DIR/docs/"
   cp "$ROOT_DIR/scripts/release/"{start_execution_controller,install_kata}.sh "$PACKAGE_DIR/"
@@ -986,6 +987,7 @@ case "${PACKAGE_COMPOSITION}" in
 esac
 cp "${ROOT_DIR}/scripts/release/install.sh" "${PACKAGE_DIR}/install.sh"
 cp "${ROOT_DIR}/scripts/release/startup.sh" "${PACKAGE_DIR}/startup.sh"
+cp "${ROOT_DIR}/src/common/startup_settings.py" "${PACKAGE_DIR}/startup_settings.py"
 cp "${ROOT_DIR}/scripts/release/shutdown.sh" "${PACKAGE_DIR}/shutdown.sh"
 cp "${ROOT_DIR}/scripts/release/uninstall.sh" "${PACKAGE_DIR}/uninstall.sh"
 cp "${ROOT_DIR}/scripts/release/package_docker.sh" "${PACKAGE_DIR}/package_docker.sh"

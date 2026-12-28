@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 
 const SOURCE_FILE = "src/webui/src/utils/audio.ts";
-const EXPECTED_FUNCTIONS = ["base64ToBytes", "bytesToBase64", "concatBytes", "downsampleTo16k", "int16ToBytes", "pcm16ToWavBlob", "playWavBlob"];
+const EXPECTED_FUNCTIONS = ["base64ToBytes", "bytesToBase64", "concatBytes", "downsampleTo16k", "int16ToBytes", "pcm16StatsFromChunks", "pcm16ToWavBlob", "playWavBlob"];
 
 function readSource(): string {
   const projectRoot = process.env.PROJECT_ROOT;
@@ -64,12 +64,17 @@ describe(SOURCE_FILE, () => {
     expect(actual).toContain("int16ToBytes");
   });
 
-  it("function exists #0006: pcm16ToWavBlob", () => {
+  it("function exists #0006: pcm16StatsFromChunks", () => {
+    const actual = extractFunctionNames(readSource());
+    expect(actual).toContain("pcm16StatsFromChunks");
+  });
+
+  it("function exists #0007: pcm16ToWavBlob", () => {
     const actual = extractFunctionNames(readSource());
     expect(actual).toContain("pcm16ToWavBlob");
   });
 
-  it("function exists #0007: playWavBlob", () => {
+  it("function exists #0008: playWavBlob", () => {
     const actual = extractFunctionNames(readSource());
     expect(actual).toContain("playWavBlob");
   });

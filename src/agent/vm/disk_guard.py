@@ -30,6 +30,13 @@ _NAMESPACES = {  # clone, unshare, setns; clone3 is 435 across these ABIs
     0xC00000B7: (220, 97, 268),
     0x40000028: (120, 337, 375),
 }
+_MOUNTS = {  # mount, umount (where present), umount2, pivot_root, chroot
+    0xC000003E: (165, 166, 155, 161),
+    0x40000003: (21, 22, 52, 217, 61),
+    0xC00000B7: (40, 39, 41, 51),
+    0x40000028: (21, 22, 52, 218, 61),
+}
+_NEW_MOUNTS = (428, 429, 430, 431, 432, 433, 442)
 _PR_SET_NO_NEW_PRIVS, _PR_SET_SECCOMP, _SECCOMP_MODE_FILTER = 38, 22, 2
 
 
@@ -49,7 +56,7 @@ class _CapabilityData(c.Structure):
     _fields_ = [("effective", c.c_uint32), ("permitted", c.c_uint32), ("inheritable", c.c_uint32)]
 
 
-def _filter(machine, deny_namespace_changes=False):
+def _filter(machine, deny_namespace_changes=False, deny_mounts=False):
     if machine not in _CALLS:
         raise RuntimeError("Unsupported session worker architecture")
     code = [(_LD_W_ABS, 0, 0, 4)]  # seccomp_data.arch
@@ -57,6 +64,10 @@ def _filter(machine, deny_namespace_changes=False):
         block = [(_LD_W_ABS, 0, 0, 0)]  # seccomp_data.nr
         for number in calls:
             block.extend([(_JEQ_K, 0, 1, number), (_RET_K, 0, 0, _DENY)])
+        if deny_mounts:
+            for mode in ((0, _X32) if arch == 0xC000003E else (0,)):
+                for number in (*_MOUNTS[arch], *_NEW_MOUNTS):
+                    block.extend([(_JEQ_K, 0, 1, number | mode), (_RET_K, 0, 0, _DENY)])
         if deny_namespace_changes:
             clone, unshare, setns = _NAMESPACES[arch]
             for mode in ((0, _X32) if arch == 0xC000003E else (0,)):
@@ -74,7 +85,7 @@ def _filter(machine, deny_namespace_changes=False):
     return (_Instruction * len(code))(*code)
 
 
-def install(*, deny_namespace_changes=False, runc_root=False) -> None:
+def install(*, deny_namespace_changes=False, runc_root=False, deny_mounts=False) -> None:
     """Stack a permanent filter after dropping privileges, before processing requests.
 
     All failures are fatal to the worker. Existing Docker filters remain in force.
@@ -86,7 +97,7 @@ def install(*, deny_namespace_changes=False, runc_root=False) -> None:
         raise RuntimeError("Unexpected session worker identity or thread count")
     if runc_root and not deny_namespace_changes:
         raise RuntimeError("Root session requires namespace restrictions")
-    code = _filter(os.uname().machine, deny_namespace_changes)
+    code = _filter(os.uname().machine, deny_namespace_changes, deny_mounts)
     program = _Program(len(code), code)
     libc = c.CDLL(None, use_errno=True)
     prctl = libc.prctl

@@ -9,7 +9,8 @@ from fastapi import HTTPException
 
 
 _SECRET_PARTS = {"key", "apikey", "password", "passwd", "pwd", "secret", "token", "credential", "credentials", "authorization", "cookie"}
-_OPAQUE_FIELDS = {"headers", "extra_headers", "env", "args", "session_id", "ca_cert"}
+_OPAQUE_FIELDS = {"headers", "extra_headers", "extra_body", "extra_params", "env", "args", "session_id", "ca_cert",
+                  "default_admin_phone"}
 
 
 def is_secret_field(key: str, value=None) -> bool:
@@ -83,13 +84,24 @@ def clear_secrets(config: dict, paths: list[list[str]]) -> None:
         target[key] = {} if isinstance(target[key], dict) else [] if isinstance(target[key], list) else ""
 
 
+def public_brand(config: dict) -> dict[str, str]:
+    brand = config.get("brand")
+    if not isinstance(brand, dict):
+        return {}
+    fields = ("name", "short_name", "logo_text", "logo_url", "tagline", "tagline_zh", "tagline_en")
+    return {
+        key: brand[key] for key in fields
+        if isinstance(brand.get(key), str) and not is_secret_field(key, brand[key])
+    }
+
+
 def public_settings(config: dict) -> dict:
     # Explicit DTO: no service addresses, filesystem paths or connection options.
     fields = {
-        "brand": {"name", "short_name", "logo_text", "logo_url", "tagline", "tagline_zh", "tagline_en"},
         "theme": {"mode", "theme_preset", "accent_color", "density"},
     }
     return {
+        "brand": public_brand(config),
         **{key: {name: item for name, item in redact_config(config.get(key, {}), include_secret_placeholders=False).items() if name in allowed}
            for key, allowed in fields.items()},
         **{key: deepcopy(config[key]) for key in ("default_llm", "default_live_model") if key in config},

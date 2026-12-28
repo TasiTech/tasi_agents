@@ -13,7 +13,7 @@
   - Linux / macOS：Python 3.12 或 3.13。
   - Windows：Python 3.12。
 - Node.js LTS 与 npm：用于安装和运行 React WebUI。
-- Docker：仅在使用容器部署或离线安装包时需要。
+- Docker：Linux／WSL 开发脚本、容器部署和离线安装包均需要本机 Docker Engine。
 - GPU 驱动：仅在使用本地 MinerU、vLLM embedding/rerank/image-embedding、ASR/TTS 服务时需要。离线包支持 `cuda` 和 `ascend` 两种 vLLM 运行时。
 
 ---
@@ -34,12 +34,12 @@ cd tasi_agents
 适用场景：本地开发、调试前后端、修改 Python/TypeScript 源码。
 
 ```bash
-./scripts/dev/install_env.sh
+./scripts/dev/install_env.sh --sandbox docker
 ./scripts/dev/run_server.sh
 ./scripts/dev/run_webui.sh --port 5173
 ```
 
-`install_env.sh` 准备 `.venv` 和 WebUI 依赖。开发 API 默认监听 `127.0.0.1:10706`，WebUI 示例使用 `127.0.0.1:5173`。首次启动前按 [README 的源码开发步骤](../README.md#源码开发)设置管理员密码。
+`--sandbox docker` 选择 Docker runc。需要 Kata 时在 Linux 执行主机上改用 `--sandbox kata`。安装脚本准备 Python、WebUI、控制器和工作镜像。`run_server.sh` 沿用安装时的选择，先启动并检查控制器，再启动 API。所选运行时未通过隔离检查时，工具执行暂停，问答和只读检索仍可使用。开发 API 默认监听 `127.0.0.1:10706`，WebUI 默认监听 `127.0.0.1:5173`。首次启动前按 [README 的源码开发步骤](../README.md#源码开发)设置管理员密码。
 
 Windows PowerShell：
 
@@ -59,6 +59,8 @@ docker compose -f docker/docker-compose.yml up -d
 ```
 
 首次启动前复制 `.env.example` 为 `.env` 并配置 `DEFAULT_ADMIN_PASSWORD`。仅在本机 HTTP 调试时设置 `TASI_COOKIE_SECURE=false`。启动后访问 `http://127.0.0.1:8501`。API 默认使用 `127.0.0.1:10706`。外部模型、知识库和文档解析地址请在 `.env` 或 WebUI 设置页中配置。
+
+需要保留 Word、Excel 和 PPT 版式时，可接入[自托管 ONLYOFFICE 只读预览](onlyoffice.md)。
 
 ### 示例 3：Docker 启动 API + WebUI + 本地 MinerU
 
@@ -159,10 +161,10 @@ cd tasi-agents-api-webui-external-202607091430
 
 ## 3. 安装源码运行环境
 
-Linux / macOS / Git Bash:
+Linux / WSL:
 
 ```bash
-./scripts/dev/install_env.sh
+./scripts/dev/install_env.sh --sandbox docker
 ```
 
 Windows PowerShell:
@@ -175,7 +177,7 @@ Windows PowerShell:
 
 补充说明：
 
-- Linux / macOS 脚本会优先查找 Python 3.13/3.12；找不到时会尝试通过系统包管理器安装，最后回退到 `uv python install 3.12`。
+- Linux / WSL 脚本优先查找 Python 3.13 或 3.12。缺少时通过系统包管理器或 uv 安装。Kata 安装可复用本地校验过的离线归档。
 - Windows 脚本会通过 `py -3.12`、`python3.12` 或常见安装路径查找 Python 3.12；找不到时会尝试通过 `winget` 安装。
 - Windows 下 `requirements.txt` 会跳过 MinerU 主包，脚本会随后用 `uv` 单独安装 `mineru[core]`，并在默认源失败时重试阿里云 PyPI 镜像。
 - 如需查看脚本参数，可运行 `./scripts/dev/install_env.sh --help` 或 `.\scripts\dev\install_env.ps1 -Help`。

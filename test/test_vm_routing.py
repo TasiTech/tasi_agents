@@ -35,6 +35,7 @@ def strict(monkeypatch, runtime):
         run_error = ""
 
         def __init__(self, req, config):
+            self.agent_name = req.agent_name
             forwarded.append((req, config))
 
         def run(self):
@@ -51,6 +52,195 @@ def strict(monkeypatch, runtime):
 def request(name="loop_agent", user="alice", **options):
     return AppRequestMessage(user_id=user, agent_name=name, session_id="exam",
                              message={"text": "hello"}, **options)
+
+
+def test_auto_routes_a_background_run_using_only_visible_agents(strict, runtime, monkeypatch):
+    from src.agent import base_agent
+    from src.agent.providers import llm
+    from src.agent.runtime import usage
+
+    configurations = {
+        "simple": {"name": "simple", "agent_class": "LLMAgent"},
+        "weather": {"name": "weather", "agent_class": "LoopAgent", "description": "Weather forecasts"},
+        "loop_agent": {"name": "loop_agent", "agent_class": "LoopAgent", "tools": ["web_search", "web_fetch"]},
+        "hidden": {"name": "hidden", "agent_class": "LoopAgent", "hidden_from_chat": True},
+        "designer": {"name": "designer", "agent_class": "LoopAgent", "internal": True},
+    }
+    monkeypatch.setattr(AgentsManager, "load_all_agents_configs", lambda self: configurations)
+    selections = []
+
+    def choose(agent, **kwargs):
+        assert kwargs["stream"] is False and "tools" not in kwargs
+        data = json.loads(kwargs["messages"][-1]["content"])
+        selections.append((agent.user_id, {item["name"] for item in data["agents"]}, data["request"]))
+        assert data["recent_messages"] == [{"role": "user", "content": "Earlier request"}]
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content='{"intent":"web","agent":"weather"}'))])
+
+    monkeypatch.setattr(base_agent, "resolve_model_configs_for_agent", lambda *args: {"router-model": {}})
+    monkeypatch.setattr(llm, "get_llm_provider", lambda *args: object())
+    monkeypatch.setattr(usage, "metered_completion", choose)
+    req = AppRequestMessage(user_id="alice", session_id="auto-chat", message={"text": "Check the weather"},
+                            history=[{"type": "user_text", "text": "Earlier request"},
+                                     {"type": "tool_result", "text": "Tool output"}])
+    run = runtime.start(req)
+    until(lambda: runtime.get("alice", run["id"])["worker_done"])
+    final = runtime.get("alice", run["id"])
+    assert final["status"] == "completed" and final["agent_name"] == "weather"
+    assert selections == [("alice", {"loop_agent", "weather"}, "Check the weather")]
+    forwarded, config = strict[0]
+    assert forwarded.session_id == "auto-chat" and forwarded.agent_name == "weather"
+    assert config is configurations["weather"]
+    assert forwarded.agent_args["_route_evidence"] == ["web_fetch", "web_search"]
+
+
+@pytest.mark.parametrize("query, name, evidence", [
+    ("你好", "simple", set()),
+    ("什么是 Docker 容器？", "simple", set()),
+    ("如何查天气预报？", "simple", set()),
+    ("翻译：今天要联网查天气", "simple", set()),
+    ("查一下北京明天的天气", "loop_agent", {"web_fetch", "web_search"}),
+    ("最新的 Python 版本是多少？", "loop_agent", {"web_fetch", "web_search"}),
+    ("获取本机 CPU、内存信息", "loop_agent", {"shell"}),
+    ("检查当前工作区的日志", "loop_agent", {"shell"}),
+    ("从知识库查询报销制度", "rag", set()),
+    ("运行测试脚本", "loop_agent", {"shell"}),
+])
+def test_auto_fast_paths_do_not_need_router_model(strict, monkeypatch, query, name, evidence):
+    from src.agent import chat_routing
+    from src.apps.interactive_app import InteractiveApp
+
+    monkeypatch.setattr(AgentsManager, "load_all_agents_configs", lambda self: {
+        "simple": {"name": "simple", "agent_class": "LLMAgent"},
+        "rag": {"name": "rag", "agent_class": "RAGAgent", "knowledge_base_only": False},
+        "loop_agent": {"name": "loop_agent", "agent_class": "LoopAgent", "tools": ["web_search", "web_fetch", "shell"]},
+        "workflow_agent": {"name": "workflow_agent", "agent_class": "WorkflowAgent"},
+    })
+    monkeypatch.setattr(chat_routing, "_model_selection", lambda *args: pytest.fail("clear requests need no classifier"))
+
+    def local_app(self, req, **kwargs):
+        self.agent_name = req.agent_name
+        self.request = req
+
+    monkeypatch.setattr(InteractiveApp, "__init__", local_app)
+    req = request("auto")
+    req.message.text = query
+    app = route_chat(req)
+    assert app.agent_name == name
+    if evidence:
+        assert set(strict[0][0].agent_args["_route_evidence"]) == evidence
+    elif name == "rag":
+        assert app.request.agent_args["knowledge_base_only"] is True
+    else:
+        assert app.request.agent_args["_route_direct"] is True
+
+
+def test_auto_checks_model_pick_against_required_capabilities(strict, monkeypatch):
+    from src.agent import chat_routing, vm
+
+    monkeypatch.setattr(AgentsManager, "load_all_agents_configs", lambda self: {
+        "simple": {"name": "simple", "agent_class": "LLMAgent"},
+        "loop_agent": {"name": "loop_agent", "agent_class": "LoopAgent", "tools": ["shell"]},
+        "research": {"name": "research", "agent_class": "LoopAgent", "tools": ["web_search"]},
+    })
+    monkeypatch.setattr(chat_routing, "_model_selection", lambda *args: {"intent": "web", "agent": "simple"})
+    req = request("auto")
+    req.message.text = "明天呢？"
+    assert route_chat(req).agent_name == "research"
+    assert strict[0][0].agent_args["_route_evidence"] == ["web_search"]
+
+    monkeypatch.setattr(vm, "configured", lambda: False)
+    req.message.text = "查一下北京明天的天气"
+    with pytest.raises(PermissionError, match="VM node not configured"):
+        route_chat(req)
+    assert len(strict) == 1
+
+
+def test_auto_reports_missing_lookup_tool(strict, monkeypatch, runtime):
+    from src.agent.runtime.models import RuntimeSettings
+
+    monkeypatch.setattr(AgentsManager, "load_all_agents_configs", lambda self: {
+        "simple": {"name": "simple", "agent_class": "LLMAgent"},
+        "loop_agent": {"name": "loop_agent", "agent_class": "LoopAgent", "tools": ["web_search"]},
+    })
+    runtime.store().save_settings(RuntimeSettings(deny=["web_search"]))
+    req = request("auto")
+    req.message.text = "帮我联网查一下"
+    with pytest.raises(ValueError, match="required tool action"):
+        route_chat(req)
+    assert not strict
+
+
+def test_auto_keeps_qa_available_when_tools_are_unavailable(strict, monkeypatch):
+    from src.agent import chat_routing, vm
+    from src.apps.interactive_app import InteractiveApp
+
+    monkeypatch.setattr(vm, "configured", lambda: False)
+    monkeypatch.setattr(AgentsManager, "load_all_agents_configs", lambda self: {
+        "simple": {"name": "simple", "agent_class": "LLMAgent"},
+        "weather": {"name": "weather", "agent_class": "LoopAgent"},
+    })
+    monkeypatch.setattr(chat_routing, "_model_selection", lambda *a: pytest.fail("only one candidate"))
+    monkeypatch.setattr(InteractiveApp, "__init__", lambda self, req, **kwargs: setattr(self, "agent_name", req.agent_name))
+    assert route_chat(request("auto")).agent_name == "simple"
+    assert not strict
+
+
+def test_auto_uses_matching_workflow_and_falls_back_after_invalid_selection(strict, monkeypatch):
+    from src.agent import chat_routing
+
+    monkeypatch.setattr(AgentsManager, "load_all_agents_configs", lambda self: {
+        "simple": {"name": "simple", "agent_class": "LLMAgent"},
+        "loop_agent": {"name": "loop_agent", "agent_class": "LoopAgent"},
+        "research": {"name": "research", "agent_class": "LoopAgent", "tools": ["web_fetch"]},
+        "expense_review": {"name": "expense_review", "agent_class": "WorkflowAgent", "description": "Review expense claims"},
+    })
+    req = request("auto")
+    req.message.text = "帮我走报销单审核流程"
+    monkeypatch.setattr(chat_routing, "_model_selection", lambda *a: {"intent": "specialist", "agent": "expense_review"})
+    assert route_chat(req).agent_name == "expense_review"
+    req.message.text = "帮我联网查一下北京明天天气"
+    monkeypatch.setattr(chat_routing, "_model_selection", lambda *a: {})
+    assert route_chat(req).agent_name == "loop_agent"
+
+
+def test_auto_mention_uses_exact_agent_and_preserves_session(strict, monkeypatch):
+    from src.agent import chat_routing
+
+    monkeypatch.setattr(chat_routing, "_model_selection", lambda *a: pytest.fail("explicit agent was routed"))
+    monkeypatch.setattr(AgentsManager, "load_agent_config", lambda self, name: {"agent_class": "LoopAgent", "name": name})
+    req = request("auto")
+    req.message.text = '@"Research Team" compare these documents'
+    route_chat(req)
+    forwarded, config = strict[0]
+    assert forwarded.agent_name == config["name"] == "Research Team"
+    assert forwarded.message.text == "compare these documents"
+    assert forwarded.session_id == req.session_id
+
+    req.agent_name = "loop_agent"
+    route_chat(req)
+    assert strict[1][0].agent_name == "loop_agent"
+
+
+def test_auto_voice_routes_recognized_text(strict, monkeypatch):
+    from src.agent import chat_routing
+    from src.apps.turn_speech import TurnSpeech
+
+    monkeypatch.setattr(AgentsManager, "load_all_agents_configs", lambda self: {
+        "simple": {"name": "simple", "agent_class": "LLMAgent"},
+        "weather": {"name": "weather", "agent_class": "LoopAgent"},
+    })
+    monkeypatch.setattr(TurnSpeech, "transcribe", lambda self, audio: "Check the weather")
+    monkeypatch.setattr(chat_routing, "_model_selection", lambda *args: pytest.fail("only one weather candidate"))
+    req = AppRequestMessage(user_id="alice", message={"audio": "recorded"})
+    app = route_chat(req)
+    assert not strict
+    transcript, reply = map(json.loads, app.run())
+    forwarded, _ = strict[0]
+    assert transcript["agent_name"] == "asr" and transcript["session_id"] == forwarded.session_id
+    assert forwarded.agent_name == "weather" and forwarded.message.text == "Check the weather"
+    assert forwarded.message.audio is None and reply["chunk_message"]["content"] == "remote"
+    assert app.agent_name == "weather"
+    app.close()
 
 
 @pytest.mark.parametrize("name,kind", [

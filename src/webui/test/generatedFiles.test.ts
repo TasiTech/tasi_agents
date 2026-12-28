@@ -1,7 +1,9 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { ApiClient } from "../src/api/client";
 import { fileLinkName } from "../src/utils/artifacts";
-import { generatedFileFromUrl, generatedFilesInText, generatedPreviewKind, normalizeGeneratedLinks } from "../src/utils/generatedFiles";
+import { generatedFileFromUrl, generatedFilesInText, normalizeGeneratedLinks } from "../src/utils/generatedFiles";
+import { codeLanguageForFile, fileFromRenderUrl, filePreviewKind } from "../src/utils/filePreview";
+import { ExternalModelResources, localGltfSource } from "../src/utils/modelPreview";
 
 const base = "https://agents.example.test/api";
 const path = `sandbox-artifacts/${"a".repeat(64)}/智能客服（预算）+ 进度.xlsx`;
@@ -13,7 +15,7 @@ it("pairs sandbox links with named files and routes old conversation links throu
   const reply = `附件如下\n- [预算与进度](${link})\n- [重复](${base}/file/render?${new URLSearchParams({ user_id: "alice", path })})`;
   expect(generatedFilesInText(reply, base, "alice")).toEqual([{ path, filename: "智能客服（预算）+ 进度.xlsx" }]);
   expect(normalizeGeneratedLinks(reply, base, "alice")).toContain(`(https://agents.example.test/api${link})`);
-  expect(generatedPreviewKind(path)).toBe("office");
+  expect(filePreviewKind(path)).toBe("office");
 });
 
 it("replaces standalone generated links with cards without hiding explanatory text or legacy downloads", () => {
@@ -33,13 +35,39 @@ it("recognizes only the current owner's sandbox artifacts on the API origin", ()
   expect(generatedFileFromUrl("/file/download?user_id=alice&path=config.yml", base, "alice")).toBeUndefined();
   expect(generatedFileFromUrl(`${link}&doc_id=other`, base, "alice")).toBeUndefined();
   expect(generatedFileFromUrl(`/file/render?user_id=alice&path=${encodeURIComponent(path + "/../secret")}`, base, "alice")).toBeUndefined();
-  expect(generatedPreviewKind("report.docx")).toBe("office");
-  expect(generatedPreviewKind("report.pptx")).toBe("office");
-  expect(generatedPreviewKind("data.pdf")).toBe("pdf");
-  expect(generatedPreviewKind("plot.svg")).toBe("image");
-  expect(generatedPreviewKind("kling-result.MP4")).toBe("video");
-  expect(generatedPreviewKind("demo.html")).toBe("text");
-  expect(generatedPreviewKind("archive.zip")).toBeUndefined();
+  expect(filePreviewKind("report.docx")).toBe("office");
+  expect(filePreviewKind("report.pptx")).toBe("office");
+  expect(filePreviewKind("data.pdf")).toBe("pdf");
+  expect(filePreviewKind("plot.svg")).toBe("image");
+  expect(filePreviewKind("kling-result.MP4")).toBe("video");
+  expect(filePreviewKind("demo.html")).toBe("html");
+  expect(filePreviewKind("archive.zip")).toBeUndefined();
+});
+
+it("recognizes model, code, Markdown and media previews with owner-bound file URLs", () => {
+  for (const filename of ["part.stl", "part.OBJ", "scene.glb", "scene.gltf"]) {
+    expect(filePreviewKind(filename)).toBe("model");
+  }
+  expect(filePreviewKind("test.py")).toBe("code");
+  expect(codeLanguageForFile("test.py")).toBe("python");
+  expect(filePreviewKind("readme.mdx")).toBe("markdown");
+  expect(filePreviewKind("recording.m4a")).toBe("audio");
+  expect(filePreviewKind("capture.webm")).toBe("video");
+  expect(filePreviewKind(".env")).toBeUndefined();
+  const url = `${base}/file/render?user_id=alice&path=models%2Fscene.glb`;
+  expect(fileFromRenderUrl(base, "alice", url)).toMatchObject({ filename: "scene.glb", path: "models/scene.glb" });
+  expect(fileFromRenderUrl(base, "bob", url)).toBeUndefined();
+  expect(fileFromRenderUrl(base, "alice", url.replace("agents.example.test", "outside.example"))).toBeUndefined();
+});
+
+it("accepts embedded model buffers and rejects external glTF resources", () => {
+  const source = (object: object) => new TextEncoder().encode(JSON.stringify(object)).buffer;
+  const asset = { version: "2.0" };
+  const buffers = [{ uri: "data:application/octet-stream;base64,YQ==", byteLength: 1 }];
+  expect(localGltfSource(source({ asset, buffers }), false)).toContain("data:application/octet-stream");
+  for (const uri of ["geometry.bin", "/api/file/download", "https://outside.example/texture.png", "blob:opaque/texture"]) {
+    expect(() => localGltfSource(source({ asset, images: [{ uri }] }), false)).toThrow(ExternalModelResources);
+  }
 });
 
 it("loads files by conversation and bounds source previews while retaining the original download URL", async () => {
@@ -48,24 +76,23 @@ it("loads files by conversation and bounds source previews while retaining the o
   const request = vi.fn()
     .mockResolvedValueOnce(Response.json({ artifacts: [{ filename: "report.html", path, size_bytes: 20 }] }))
     .mockResolvedValueOnce(new Response("文".repeat(180_000)))
-    .mockResolvedValueOnce(new Response("wrong response", { headers: { "Content-Type": "text/plain" } }))
-    .mockResolvedValueOnce(new Response("%PDF-1.7", { headers: { "Content-Type": "application/pdf" } }))
-    .mockResolvedValueOnce(new Response("<html>Office preview</html>", { headers: { "Content-Type": "text/html" } }));
+    .mockResolvedValueOnce(new Response(Uint8Array.of(0x50, 0x4b, 3, 4, 123)))
+    .mockResolvedValueOnce(new Response("<html>Office preview</html>"))
+    .mockResolvedValueOnce(new Response(null, { headers: { "Content-Length": String(17 * 1024 * 1024) } }));
   vi.stubGlobal("fetch", request);
   const api = new ApiClient("/api");
   const { signal } = new AbortController();
   const result = await api.sandboxArtifacts("chat & 1", signal);
   expect(result.artifacts[0].path).toBe(path);
   expect(new URL(request.mock.calls[0][0]).searchParams.get("session_id")).toBe("chat & 1");
-  const preview = await api.readFilePreview("alice", path, false, signal);
-  if (preview.kind === "pdf") throw new Error("Unexpected PDF");
+  const preview = await api.readFilePreview("alice", { path }, signal);
   expect(preview.truncated).toBe(true);
   expect(preview.content).toBe("文".repeat(Math.floor(512 * 1024 / 3)));
   expect(request.mock.calls[1][0]).toBe(api.fileDownloadUrl("alice", { path }));
-  await expect(api.readFilePreview("alice", path, true, signal)).rejects.toThrow("Invalid Office preview");
-  expect(request.mock.calls[2][0]).toBe(api.fileRenderUrl("alice", { path, layout: true }));
-  const layout = await api.readFilePreview("alice", path, true, signal);
-  expect(layout.kind).toBe("pdf");
-  if (layout.kind === "pdf") expect(await layout.blob.text()).toBe("%PDF-1.7");
-  await expect(api.readFilePreview("alice", path, true, signal)).resolves.toMatchObject({ kind: "html" });
+  const office = await api.readOfficeFile("alice", { path }, signal);
+  expect(Array.from(new Uint8Array(office))).toEqual([0x50, 0x4b, 3, 4, 123]);
+  expect(request.mock.calls[2][0]).toBe(api.fileDownloadUrl("alice", { path }));
+  await expect(api.readOfficeFile("alice", { docId: "doc-1" }, signal)).rejects.toThrow("Invalid Office document");
+  expect(request.mock.calls[3][0]).toBe(api.fileDownloadUrl("alice", { docId: "doc-1" }));
+  await expect(api.readOfficeFile("alice", { path }, signal)).rejects.toThrow("File preview is too large");
 });

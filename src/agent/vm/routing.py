@@ -5,6 +5,7 @@ from typing import Literal
 from uuid import uuid4
 
 from src.agent import vm
+from src.agent.chat_routing import AUTO_AGENT, chat_mention, requested_name, select_chat_agent
 from src.common.messages import AppRequestMessage
 
 
@@ -82,13 +83,33 @@ def _request_options(req: AppRequestMessage, local: bool, run_id: str | None) ->
 def route_chat(req: AppRequestMessage, *, run_id: str | None = None, resolved_config: dict | None = None):
     """Resolve once before creating an Agent. Only RunService supplies run_id."""
     from src.agent.agents_manager import AgentsManager
-    from src.apps.constants import DEFAULT_AGENT_NAME
 
     if not req.user_id.strip():
         raise PermissionError("VM routing requires an authenticated user")
-    name = req.agent_name.strip() or DEFAULT_AGENT_NAME
+    if not req.session_id.strip():
+        req = req.model_copy(update={"session_id": "session_" + uuid4().hex})
+    name = requested_name(req.agent_name)
+    sandbox_required = vm.required(req.user_id)
+    if resolved_config is None and name == AUTO_AGENT and req.message:
+        mentioned, text = chat_mention(req.message.text)
+        if mentioned:
+            if not text and not (req.message.audio or req.message.image or req.message.images):
+                raise ValueError("Send a message after the agent mention")
+            name = requested_name(mentioned)
+            req = req.model_copy(update={"message": req.message.model_copy(update={"text": text})})
+        if name == AUTO_AGENT and req.message.audio and not (req.message.text or "").strip():
+            from src.apps.auto_voice_app import AutoVoiceApp
+            return AutoVoiceApp(req, lambda request: route_chat(request, run_id=run_id))
+
     # A web publication must run the exact config already checked against its fingerprint.
-    config = resolved_config if resolved_config is not None else AgentsManager(user_id=req.user_id).load_agent_config(name)
+    config = resolved_config
+    routing_options = {}
+    if config is None:
+        manager = AgentsManager(user_id=req.user_id)
+        if name == AUTO_AGENT:
+            name, config, routing_options = select_chat_agent(manager, req, sandbox_required=sandbox_required)
+        else:
+            config = manager.load_agent_config(name)
     if not config:
         raise ValueError("Agent configuration not found")
     kind = config.get("agent_class")
@@ -96,16 +117,16 @@ def route_chat(req: AppRequestMessage, *, run_id: str | None = None, resolved_co
     if not implementation:
         raise ValueError("Unknown agent type")
     local = is_local_qa(config, implementation)
-    if not local and kind not in {"LoopAgent", "LiveAgent", "WorkflowAgent"}:
+    if sandbox_required and not local and kind not in {"LoopAgent", "LiveAgent", "WorkflowAgent"}:
         raise PermissionError("Unsupported Agent or tool configuration in VM mode")
     if req.queue_live_task and (not run_id or kind != "LiveAgent"):
         raise ValueError("Live tasks require a background Live Agent run")
     request = req.model_copy(update={
         "agent_name": name,
-        "session_id": req.session_id.strip() or "session_" + uuid4().hex,
-        "agent_args": _request_options(req, local, run_id),
+        "session_id": req.session_id.strip(),
+        "agent_args": {**_request_options(req, local, run_id), **routing_options},
     })
-    if local:
+    if local or not sandbox_required:
         from src.apps.interactive_app import InteractiveApp
         return InteractiveApp(req=request, resolved_config=config)
 

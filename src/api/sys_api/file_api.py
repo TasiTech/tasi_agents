@@ -2,18 +2,20 @@ from __future__ import annotations
 
 import difflib
 import base64
+import hashlib
 import html
 import json
 import mimetypes
 import re
 import tempfile
+import time
 from io import BytesIO
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 from urllib.parse import quote
 
-from fastapi import status
+from fastapi import HTTPException, Request, status
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel
@@ -27,7 +29,9 @@ from reportlab.pdfbase.cidfonts import UnicodeCIDFont
 from reportlab.platypus import Paragraph, Preformatted, SimpleDocTemplate, Spacer, Table, TableStyle
 
 from src.agent.tools.workspace_paths import get_user_workspace_root
+from src.api import onlyoffice
 from src.api.base_api import BaseResponse, raise_http_exception
+from src.api.security import bind_user_id
 from src.common import DocumentOperResultCode, S3Conn, database_client, logger
 from src.common.file_artifacts import candidate_workspace_relative_paths
 from src.doc_processor.parser.office_parser import OfficeParser
@@ -51,6 +55,12 @@ class ExportMessagePdfRequest(BaseModel):
     html: Optional[str] = None
 
 
+class OfficePreviewRequest(BaseModel):
+    path: str = ""
+    doc_id: str = ""
+    language: Literal["en", "zh-CN"] = "zh-CN"
+
+
 def _require_user_id(user_id: Optional[str]) -> str:
     normalized_user_id = str(user_id or "").strip()
     if not normalized_user_id:
@@ -62,7 +72,23 @@ def _require_user_id(user_id: Optional[str]) -> str:
     return normalized_user_id
 
 
+_PLAYABLE_MEDIA = {
+    ".mp3": "audio/mpeg",
+    ".wav": "audio/wav",
+    ".ogg": "audio/ogg",
+    ".oga": "audio/ogg",
+    ".m4a": "audio/mp4",
+    ".flac": "audio/flac",
+    ".mp4": "video/mp4",
+    ".webm": "video/webm",
+    ".mov": "video/quicktime",
+}
+
+
 def _guess_media_type(path_like: str, fallback: str = "application/octet-stream") -> str:
+    playable = _PLAYABLE_MEDIA.get(Path(path_like).suffix.lower())
+    if playable:
+        return playable
     media_type, _ = mimetypes.guess_type(path_like)
     return media_type or fallback
 
@@ -247,7 +273,8 @@ def _is_renderable(resolved: ResolvedFile) -> bool:
     return (
         media_type.startswith("text/")
         or media_type.startswith("image/")
-        or media_type in {"application/json", "application/pdf", "video/mp4"}
+        or media_type in {"application/json", "application/pdf"}
+        or media_type in _PLAYABLE_MEDIA.values()
     )
 
 
@@ -272,7 +299,7 @@ _RENDERABLE_SUFFIXES = {
     ".jpeg",
     ".gif",
     ".webp",
-    ".mp4",
+    *_PLAYABLE_MEDIA,
     *_OFFICE_PREVIEW_SUFFIXES,
 }
 
@@ -640,7 +667,7 @@ def _office_layout_response(user_id: str, resolved: ResolvedFile) -> Response:
         pdf = render_in_sandbox(user_id, suffix, source)
     except (OSError, ValueError, RuntimeError, EOFError) as exc:
         logger.info("Office layout preview unavailable (%s)", type(exc).__name__)
-        return _build_office_preview_response(resolved)
+        raise HTTPException(503, "Office layout preview unavailable") from None
     return Response(
         content=pdf,
         media_type="application/pdf",
@@ -699,6 +726,61 @@ async def download_file_api(user_id: str, path: str = "", doc_id: str = ""):
     normalized_user_id = _require_user_id(user_id)
     resolved = _resolve_file(normalized_user_id, path=path, doc_id=doc_id)
     return _build_file_response(resolved, inline=False)
+
+
+def _onlyoffice_file_data(resolved: ResolvedFile) -> tuple[str, bytes]:
+    extension = Path(resolved.filename).suffix.lower().lstrip(".")
+    if extension not in onlyoffice.DOCUMENT_TYPES:
+        raise HTTPException(415, "Unsupported Office preview format")
+    if resolved.local_path is not None:
+        try:
+            with resolved.local_path.open("rb") as stream:
+                content = stream.read(onlyoffice.MAX_FILE_SIZE + 1)
+        except OSError:
+            raise HTTPException(404, "Office file is no longer available") from None
+    else:
+        content = resolved.content_bytes or b""
+    if len(content) > onlyoffice.MAX_FILE_SIZE:
+        raise HTTPException(413, "Office file is too large to preview")
+    if not content.startswith(b"PK\x03\x04"):
+        raise HTTPException(415, "Invalid Office file")
+    return extension, content
+
+
+def onlyoffice_config_api(user_id: str, preview: OfficePreviewRequest):
+    owner = bind_user_id(user_id, self_only=True)
+    viewer = onlyoffice.OnlyOffice.from_env()
+    if viewer is None:
+        return {"provider": "browser"}
+    path, doc_id = preview.path.strip(), preview.doc_id.strip()
+    resolved = _resolve_file(owner, path=path, doc_id=doc_id)
+    extension, content = _onlyoffice_file_data(resolved)
+    digest = hashlib.sha256(content).hexdigest()
+    # The Docs cache must never join different users or revisions under one key.
+    cache_identity = json.dumps([viewer.storage_url, owner, path, doc_id, resolved.filename, digest], ensure_ascii=False)
+    key = hashlib.sha256(cache_identity.encode()).hexdigest()
+    ticket = onlyoffice.issue_grant(database_client, owner, path, doc_id, digest)
+    return viewer.editor_config(ticket, key, resolved.filename, extension, preview.language)
+
+
+def onlyoffice_source_api(request: Request, ticket: str = ""):
+    viewer = onlyoffice.OnlyOffice.from_env()
+    if viewer is None:
+        raise HTTPException(404, "Office preview is unavailable")
+    key = onlyoffice.grant_key(ticket)
+    viewer.authorize_download(request.headers.get("authorization", ""), ticket)
+    grant = database_client.get(key)
+    if not grant or grant["expires_at"] <= time.time():
+        raise HTTPException(410, "Office preview link expired")
+    resolved = _resolve_file(grant["user_id"], path=grant["path"], doc_id=grant["doc_id"])
+    _, content = _onlyoffice_file_data(resolved)
+    if hashlib.sha256(content).hexdigest() != grant["digest"]:
+        raise HTTPException(410, "Office document changed. Open its preview again.")
+    return Response(content, media_type=resolved.media_type, headers={
+        "Content-Disposition": _build_content_disposition(resolved.filename, "attachment"),
+        "Cache-Control": "private, no-store",
+        "X-Content-Type-Options": "nosniff",
+    })
 
 
 async def render_file_api(user_id: str, path: str = "", doc_id: str = "", layout: bool = False):

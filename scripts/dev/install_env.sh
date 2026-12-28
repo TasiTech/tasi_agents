@@ -7,18 +7,23 @@ VENV_DIR="${PROJECT_ROOT}/.venv"
 PYTHON_RUNTIME_CHECK='import sys; raise SystemExit(0 if (3, 12) <= sys.version_info[:2] < (3, 14) else 1)'
 PYTHON_RUNTIME_LABEL='Python 3.12 or 3.13'
 UV_INSTALLER_URL='https://astral.sh/uv/install.sh'
+source "$SCRIPT_DIR/execution.sh"
 
 usage() {
   cat <<'EOF'
 Usage:
-  ./scripts/dev/install_env.sh
+  ./scripts/dev/install_env.sh --sandbox docker|kata
 
 Install the source runtime environment:
   - create or reuse .venv
   - install backend Python dependencies from requirements.txt
   - install frontend dependencies under src/webui
+  - prepare the selected Docker runtime and build TASI execution images
 
 Options:
+  --sandbox docker|kata
+      Select Docker runc or Kata. Subsequent installs and starts reuse this choice.
+
   -h, --help
       Show this help text and exit.
 
@@ -40,7 +45,8 @@ Requirements:
   - Node.js LTS with npm
 
 Examples:
-  ./scripts/dev/install_env.sh
+  ./scripts/dev/install_env.sh --sandbox docker
+  ./scripts/dev/install_env.sh --sandbox kata
 EOF
 }
 
@@ -48,8 +54,9 @@ if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
   usage
   exit 0
 fi
-if [[ "$#" -gt 0 ]]; then
-  echo "Unexpected argument: $1" >&2
+dev_execution_args "$@"
+if (( ${#DEV_APP_ARGS[@]} )); then
+  echo "Unexpected argument: ${DEV_APP_ARGS[0]}" >&2
   usage >&2
   exit 1
 fi
@@ -349,6 +356,47 @@ resolve_python() {
   printf '%s\n' "${python_exe}"
 }
 
+prepare_docker_engine() {
+  dev_use_local_docker
+  if [[ ! -x /usr/bin/docker ]]; then
+    if command -v apt-get >/dev/null 2>&1; then
+      run_with_sudo_if_needed apt-get update
+      try_install_packages apt-get docker.io
+    else
+      echo "Install Docker Engine for this Linux distribution, then rerun the installer." >&2
+      return 1
+    fi
+  fi
+  if [[ ! -S /var/run/docker.sock ]]; then
+    if [[ -d /run/systemd/system ]]; then
+      run_with_sudo_if_needed systemctl start docker
+    else
+      run_with_sudo_if_needed service docker start
+    fi
+  fi
+  dev_check_docker
+}
+
+prepare_kata_runtime() {
+  local installer="$PROJECT_ROOT/scripts/release/install_kata.sh"
+  if [[ -x /opt/kata/bin/kata-runtime ]]; then
+    bash "$installer" --check
+    return
+  fi
+  local cache="$DEV_INSTALL_DIR/kata-cache" stage archive
+  mkdir -p -- "$cache"
+  stage="$(mktemp -d "$DEV_INSTALL_DIR/kata-stage.XXXXXX")"
+  bash "$installer" --stage "$stage" --archive-dir "$cache"
+  for archive in "$stage"/kata-go-static-*.tar.zst; do
+    run_with_sudo_if_needed bash "$installer" --tasi-profile --archive "$archive"
+    rm -f -- "$archive"
+  done
+  rmdir -- "$stage"
+}
+
+prepare_docker_engine
+if [[ "$DEV_SANDBOX" == kata ]]; then prepare_kata_runtime; fi
+
 PYTHON_EXE="$(resolve_python)"
 
 if [[ ! -x "${VENV_DIR}/bin/python" ]]; then
@@ -375,9 +423,16 @@ echo "==> Installing backend dependencies"
 NPM_EXE="$(resolve_npm)"
 
 echo "==> Installing frontend dependencies"
-"${NPM_EXE}" install --prefix "${PROJECT_ROOT}/src/webui"
+"${NPM_EXE}" install --include=optional --prefix "${PROJECT_ROOT}/src/webui"
+
+echo "==> Building development execution images"
+dev_build_execution_images "$VENV_PYTHON"
+mkdir -p -- "$DEV_INSTALL_DIR"
+runtime_file="$(mktemp "$DEV_INSTALL_DIR/runtime.XXXXXX")"
+printf '%s\n' "$DEV_SANDBOX" > "$runtime_file"
+mv -fT -- "$runtime_file" "$DEV_INSTALL_DIR/runtime"
 
 echo
-echo "Source environment installed."
+echo "Source environment and $DEV_SANDBOX execution images installed."
 echo "Backend: ./scripts/dev/run_server.sh"
 echo "WebUI:   ./scripts/dev/run_webui.sh"

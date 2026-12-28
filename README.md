@@ -1,6 +1,6 @@
 # TASI Agents
 
-简体中文 · [English](README_EN.md)
+简体中文 · [English](README_EN.md) · [1.2.0 发布说明](docs/release_notes_1.2.0.md)
 
 TASI Agents 是面向服务器和内网部署的多用户智能体平台。用户通过 WebUI 使用会话、项目、知识库和工作流，管理员统一管理模型、执行沙箱和工具策略。后端提供 FastAPI REST 和 WebSocket 接口，前端使用 React、TypeScript 和 Vite。
 
@@ -52,7 +52,7 @@ Linux 和 macOS 使用 Python 3.12 或 3.13，Windows 安装脚本使用 Python 
 在仓库根目录安装依赖，在终端一启动 API。首次启动须提供管理员密码。
 
 ```bash
-bash ./scripts/dev/install_env.sh
+bash ./scripts/dev/install_env.sh --sandbox docker
 read -r -s -p 'Initial admin password: ' DEFAULT_ADMIN_PASSWORD
 printf '\n'
 export DEFAULT_ADMIN_PASSWORD
@@ -133,6 +133,18 @@ bash scripts/release/build.sh --platform arm64 --variant api-webui-external --ve
 ```
 
 默认生成 `dist/tasi-agents-<变体>-<版本>.tar.gz` 和校验文件。包内包含 API、WebUI、执行控制器、工作镜像、Kata 离线介质和对应架构的 Ubuntu 24.04 沙箱镜像。Ubuntu 镜像随安装包交付。需要本地 MinerU、向量服务或语音服务时，按 [安装与构建指南](docs/install.md#8-构建离线安装包)选择对应变体。
+
+## 回归测试
+
+用下面的脚本回归 API。它用临时工作区和 SQLite 测试数据验证接口，需先安装项目的 API 和开发依赖，无需启动应用服务。脚本支持 pytest 的筛选和报告参数，测试失败时返回非零退出码。
+
+```bash
+uv run --group api --group dev python scripts/dev/run_api_tests.py
+uv run --group api --group dev python scripts/dev/run_api_tests.py -k generation -x
+uv run --group api --group dev --with coverage python scripts/dev/run_api_tests.py --coverage
+```
+
+已安装依赖时，可直接用该环境的 Python 执行 `python scripts/dev/run_api_tests.py`。完整 Python 测试和前端检查可单独运行。
 
 ```bash
 uv run --group full --group dev python -m pytest -q

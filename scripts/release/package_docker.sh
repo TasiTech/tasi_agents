@@ -275,11 +275,16 @@ package_env_example_files() {
 }
 
 load_package_env() {
+  local project_mode="${1:-next}"
   local file
   local line
   local key
   local value
   local requested_webui_bind="${WEBUI_BIND_HOST+x}"
+  local -A explicit_startup=()
+  for key in API_PORT WEBUI_PORT API_BIND_HOST WEBUI_BIND_HOST WEBUI_TLS_CERT WEBUI_TLS_KEY COMPOSE_PROJECT_NAME CONFIG_FILE RUNTIME_ROOT; do
+    if [[ -v $key ]]; then explicit_startup[$key]=1; fi
+  done
   # A deployment-level VM requirement or --vm-sandbox takes precedence over
   # the Docker package default. Explicitly conflicting exports still fail.
   if [[ "${TASI_REQUIRE_VM:-}" =~ ^[Tt][Rr][Uu][Ee]$ && ! -v TASI_EXECUTION_BACKEND ]] &&
@@ -327,6 +332,20 @@ load_package_env() {
       export "${key}=${value}"
     done < "${file}"
   done
+  if [[ -f workspace/.tasi-startup.json ]]; then
+    local startup_values
+    startup_values="$(python3 ./startup_settings.py package)" || return 1
+    while IFS='=' read -r key value; do
+      [[ -n "$key" ]] || continue
+      if [[ "$project_mode" == active && "$key" == COMPOSE_PROJECT_NAME ]]; then continue; fi
+      if [[ -z "${explicit_startup[$key]:-}" ]]; then export "${key}=${value}"; fi
+    done <<< "$startup_values"
+  fi
+  if [[ "$project_mode" == active && -z "${explicit_startup[COMPOSE_PROJECT_NAME]:-}" && -f .bootstrap/active-project ]]; then
+    IFS= read -r value < .bootstrap/active-project || return 1
+    [[ "$value" =~ ^[a-z0-9][a-z0-9_-]{0,62}$ ]] || return 1
+    export COMPOSE_PROJECT_NAME="$value"
+  fi
   # Match the API's case/space normalization on start, stop and uninstall.
   local backend
   backend="$(trim_value "${TASI_EXECUTION_BACKEND:-}")"
@@ -942,6 +961,9 @@ docker_cli_start_api() {
     --network "$(package_network_name)" \
     --network-alias api \
     --add-host "host.docker.internal:host-gateway" \
+    -e "API_BIND_HOST=${API_BIND_HOST:-0.0.0.0}" -e "WEBUI_BIND_HOST=${WEBUI_BIND_HOST:-0.0.0.0}" \
+    -e "API_PORT=$(env_value API_PORT 10706)" -e "WEBUI_PORT=$(env_value WEBUI_PORT 8501)" \
+    -e "COMPOSE_PROJECT_NAME=$(env_value COMPOSE_PROJECT_NAME tasi-agents)" -e WEBUI_TLS_CERT -e WEBUI_TLS_KEY \
     -e "CONFIG_FILE=$(env_value CONFIG_FILE config/config.yaml)" \
     -e "RUNTIME_ROOT=/app" \
     -e "TASI_ALLOW_REGISTRATION=${TASI_ALLOW_REGISTRATION:-false}" \
@@ -1263,6 +1285,18 @@ compose_or_docker_up() {
   normalized="$(normalize_services_for_up "$@")" || return 1
   mapfile -t services <<< "${normalized}"
   prepare_packaged_execution || return 1
+  if [[ -f .bootstrap/active-project ]]; then
+    local active_project requested_project active_services
+    IFS= read -r active_project < .bootstrap/active-project || return 1
+    requested_project="$(env_value COMPOSE_PROJECT_NAME tasi-agents)"
+    if [[ "$active_project" != "$requested_project" ]]; then
+      active_services="$(docker ps --filter "network=$(COMPOSE_PROJECT_NAME="$active_project" package_network_name)" --format '{{.ID}}')" || return 1
+      if [[ -n "$active_services" ]]; then
+        echo "Stop the current deployment before applying the new project name." >&2
+        return 1
+      fi
+    fi
+  fi
   export VLLM_IMAGE="$(vllm_runtime_image)"
   compose_file_args
   for service in "${services[@]}"; do
@@ -1317,19 +1351,29 @@ compose_or_docker_up() {
     fi
   fi
   if [[ "${TASI_EXECUTION_BACKEND:-}" == docker ]]; then
-    docker_cli_up "${services[@]}"
+    docker_cli_up "${services[@]}" && remember_active_project
     return
   fi
   if compose --env-file .env "${COMPOSE_FILE_ARGS[@]}" up -d --remove-orphans "${services[@]}"; then
+    remember_active_project
     return
   fi
 
   echo "Docker Compose failed. Falling back to docker CLI." >&2
-  docker_cli_up "${services[@]}"
+  docker_cli_up "${services[@]}" && remember_active_project
+}
+
+remember_active_project() {
+  local project tmp
+  project="$(env_value COMPOSE_PROJECT_NAME tasi-agents)"
+  [[ "$project" =~ ^[a-z0-9][a-z0-9_-]{0,62}$ && ! -L .bootstrap ]] || return 1
+  mkdir -p -m 700 .bootstrap || return 1
+  tmp="$(mktemp .bootstrap/project.XXXXXX)" || return 1
+  printf '%s\n' "$project" > "$tmp" && mv -f -- "$tmp" .bootstrap/active-project
 }
 
 compose_or_docker_stop() {
-  load_package_env
+  load_package_env active || return 1
   if [[ "${TASI_EXECUTION_BACKEND:-}" == docker ]]; then
     if packaged_execution_controller; then
       [[ -e .execution-deployment-id || -L .execution-deployment-id ]] || return 0
@@ -1352,7 +1396,7 @@ compose_or_docker_stop() {
 }
 
 compose_or_docker_down() {
-  load_package_env
+  load_package_env active || return 1
   if [[ "${TASI_EXECUTION_BACKEND:-}" == docker ]]; then
     if packaged_execution_controller; then
       [[ -e .execution-deployment-id || -L .execution-deployment-id ]] || return 0

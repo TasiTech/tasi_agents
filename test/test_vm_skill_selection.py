@@ -186,6 +186,53 @@ def test_workspace_skill_tools_scratch_and_artifact_filtering(runtime, tmp_path,
     assert os.getenv("TMPDIR") == original_tmp
 
 
+def test_runc_skill_files_can_be_read_and_executed_in_the_workspace(runtime, tmp_path, monkeypatch):
+    from src.agent.vm import bridge
+    from src.agent.vm.worker import SessionTools
+
+    work = tmp_path / "work"
+    work.mkdir()
+    private = tmp_path / "outside.txt"
+    private.write_text("outside")
+    monkeypatch.setenv("TASI_VM_WORKER", "1")
+    monkeypatch.setenv("TASI_CONTAINER_RUNTIME", "runc")
+    monkeypatch.setenv("TASI_SKILLS_MOUNTED", "1")
+    monkeypatch.setattr(bridge, "channel", object())
+    skills = {"weather-advisor": {
+        "SKILL.md": "---\nname: weather-advisor\ndescription: Test forecast skill\n---\nRun `scripts/weather.py`.",
+        "scripts/weather.py": "from pathlib import Path\n"
+                              "print((Path(__file__).parent.parent / 'references/example.txt').read_text())\n",
+        "references/example.txt": "forecast fixture",
+    }}
+    names = ["weather-advisor", "read_file", "write_file", "search_files", "python"]
+
+    with stage_skills(work, skills, in_workspace=True) as directory:
+        assert directory == work / ".skills" and not directory.is_symlink()
+        script = directory / "weather-advisor/scripts/weather.py"
+        assert script.stat().st_mode & 0o555 == 0o555 and not script.stat().st_mode & 0o222
+        session = SessionTools(work, "alice", names, skills)
+
+        def call(name, **kwargs):
+            tool, = session.get_tools([name])
+            return asyncio.run(tool.execute(**kwargs))
+
+        description = call("weather-advisor")
+        assert str(script) in description.content and ".tasi-skills-" not in description.content
+        assert call("read_file", path=".skills/weather-advisor/scripts/weather.py").success
+        assert call("read_file", path=str(script)).success
+        search = call("search_files", path=".skills/weather-advisor", query="weather.py")
+        assert json.loads(search.content)["matches"] == [{"path": ".skills/weather-advisor/scripts/weather.py"}]
+        result = call("python", working_directory=".skills/weather-advisor",
+                      code="import runpy; runpy.run_path('scripts/weather.py')")
+        assert result.success and "forecast fixture" in result.content
+        assert not call("read_file", path=str(private)).success
+        assert not call("write_file", path=str(script), content="changed").success
+        assert call("write_file", path="result.txt", content="result").success
+    assert not directory.exists()
+    assert (work / "result.txt").read_text() == "result"
+    assert private.read_text() == "outside"
+
+
 def test_staging_does_not_reuse_user_files_or_follow_links(tmp_path):
     work = tmp_path / "workspace"
     work.mkdir()

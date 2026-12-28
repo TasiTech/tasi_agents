@@ -24,13 +24,29 @@ class Bridge:
                 raise PermissionError(result.get("message") or "Platform rejected this operation")
             return result.get("value")
 
-    def chat_completion(self, *, stream, **kwargs):
+    def steering_checkpoint(self):
+        from src.agent.runtime.steering import SteeringUpdate
+
+        with self.lock:
+            self.send({"type": "model", "steering_checkpoint": True})
+            frame = read(self.reader)
+            if frame.get("type") != "delta" or not isinstance(frame.get("steering"), list):
+                raise ValueError("Unexpected live input response")
+            if read(self.reader).get("type") != "end":
+                raise ValueError("Missing live input response barrier")
+            return SteeringUpdate(frame["steering"])
+
+    def chat_completion(self, *, stream, steering=False, **kwargs):
         from src.agent.providers.llm.response import ProviderResponse
+        from src.agent.runtime.steering import SteeringUpdate
 
         def chunks():
             terminal = None
             with self.lock:
-                self.send({"type": "model", "stream": stream, "arguments": kwargs})
+                request = {"type": "model", "stream": stream, "arguments": kwargs}
+                if steering:
+                    request["steering"] = True
+                self.send(request)
                 while True:
                     frame = read(self.reader)
                     if frame.get("type") == "end":
@@ -39,6 +55,14 @@ class Bridge:
                         break
                     if frame.get("type") != "delta":
                         raise ValueError("Unexpected model response")
+                    if "steering" in frame:
+                        if not steering:
+                            raise ValueError("Unexpected live input")
+                        update = SteeringUpdate(frame["steering"], frame.get("previous_answer", ""))
+                        update.apply(kwargs["messages"])
+                        terminal = None
+                        yield update
+                        continue
                     item = ProviderResponse.from_payload(frame["value"])
                     # LoopAgent may call a tool synchronously on the final
                     # delta. Drain the model channel before yielding it.

@@ -87,6 +87,7 @@ function taskStatusLabel(task: ScheduledTask, tr: TranslateFn): string {
 
 export default function TasksPage({ api, userId, tr }: TasksPageProps): JSX.Element {
   const [tasks, setTasks] = useState<ScheduledTask[]>([]);
+  const [defaultTimezone, setDefaultTimezone] = useState("");
   const [agents, setAgents] = useState<string[]>(["loop_agent"]);
   const [name, setName] = useState("");
   const [prompt, setPrompt] = useState("");
@@ -115,6 +116,7 @@ export default function TasksPage({ api, userId, tr }: TasksPageProps): JSX.Elem
         throw new Error(result.result_message || "Failed to load tasks");
       }
       setTasks(result.tasks || []);
+      setDefaultTimezone(result.default_timezone || "");
     } catch (e) {
       setError(String(e));
       setTasks([]);
@@ -176,7 +178,7 @@ export default function TasksPage({ api, userId, tr }: TasksPageProps): JSX.Elem
       scheduleMonthDays: monthDays,
       agentName,
       sessionId: sessionId.trim(),
-      timezone: "Asia/Shanghai",
+      timezone: defaultTimezone || undefined,
       deliver,
       enabled: true,
       executionMode,
@@ -285,7 +287,7 @@ export default function TasksPage({ api, userId, tr }: TasksPageProps): JSX.Elem
             />
           </label>
           <label>
-            {tr("Schedule", "计划类型")}
+            {tr("Schedule", "计划类型")}{defaultTimezone ? ` · ${defaultTimezone}` : ""}
             <select value={scheduleType} onChange={(e) => setScheduleType(e.target.value as ScheduledTaskType)}>
               <option value="once">{tr("Once", "一次")}</option>
               <option value="interval">{tr("Interval", "间隔")}</option>

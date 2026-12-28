@@ -2,8 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import copy
-import uuid
-from pathlib import Path
 
 import pytest
 import yaml
@@ -53,8 +51,8 @@ def runtime_db(monkeypatch):
     return fake
 
 
-def test_llm_settings_api_reads_and_updates_database_config(monkeypatch, runtime_db) -> None:
-    workspace_dir = _make_local_tmp_dir("llm_settings_api")
+def test_llm_settings_api_reads_and_updates_database_config(monkeypatch, runtime_db, tmp_path) -> None:
+    workspace_dir = tmp_path
     config_path = workspace_dir / "config.yaml"
     original_global_config = copy.deepcopy(g_config)
     registry_module._PROVIDER_CACHE.clear()
@@ -126,9 +124,3 @@ def test_llm_settings_api_reads_and_updates_database_config(monkeypatch, runtime
         registry_module._PROVIDER_CACHE.clear()
         g_config.clear()
         g_config.update(original_global_config)
-
-
-def _make_local_tmp_dir(prefix: str) -> Path:
-    target = (Path.cwd() / ".tmp" / f"{prefix}_{uuid.uuid4().hex[:8]}").resolve()
-    target.mkdir(parents=True, exist_ok=True)
-    return target

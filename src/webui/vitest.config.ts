@@ -1,4 +1,7 @@
+import { fileURLToPath } from "node:url";
 import { defineConfig } from "vitest/config";
+
+process.env.PROJECT_ROOT ??= fileURLToPath(new URL("../../", import.meta.url));
 
 export default defineConfig({
   test: {

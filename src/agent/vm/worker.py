@@ -72,20 +72,15 @@ class SessionTools:
             from src.agent.tools.skill_tool import SkillTool
             import re
             skill_root = root / ".skills"
-            if os.getenv("TASI_CONTAINER_RUNTIME") == "runc":
-                source = Path(os.environ.get("TASI_SKILLS_SOURCE", ""))
-                if (source.parent != root.parent or not source.name.startswith(".tasi-skills-")
-                        or not skill_root.is_symlink() or skill_root.readlink() != source):
-                    raise RuntimeError("Invalid mapped skill directory")
-                skill_root = source
-            if os.getenv("TASI_SKILLS_MOUNTED") != "1" or skill_root.is_symlink() or not skill_root.is_dir():
-                raise RuntimeError("Missing read-only skill mount")
+            if (os.getenv("TASI_SKILLS_MOUNTED") != "1" or skill_root.is_symlink()
+                    or skill_root.is_junction() or not skill_root.is_dir()):
+                raise RuntimeError("Missing prepared workspace skills")
             for name in skills:
                 if not re.fullmatch(r"[A-Za-z0-9_.-]+", name) or name in {".", ".."}:
                     raise ValueError("Invalid VM skill name")
                 folder = skill_root / name
-                if folder.is_symlink() or not folder.is_dir():
-                    raise ValueError("Invalid mounted skill")
+                if folder.is_symlink() or folder.is_junction() or not folder.is_dir():
+                    raise ValueError("Invalid staged skill")
                 tool = SkillTool.from_directory(folder)
                 if name not in names or tool.name != name:
                     raise ValueError("Unexpected VM skill")
@@ -107,6 +102,7 @@ class SessionTools:
 def execute(channel, request, root):
     cfg = request["config"]
     channel.tool_recovery = request.get("tool_recovery") is True
+    channel.live_input = request.get("live_input") is True
     if cfg["agent_class"] == "McpDiscovery":
         import asyncio
         from .mcp_runtime import discover
@@ -166,7 +162,12 @@ def execute(channel, request, root):
                 "workspace-relative paths. Use $TMPDIR for transient files. Save the files the user should "
                 "receive under outputs/ so they can be previewed or downloaded in chat. If a downloaded "
                 "file is itself a deliverable, copy it from downloads/ to outputs/. "
-                "Keep existing session files usable at their original paths.")
+                "Keep existing session files usable at their original paths. "
+                "Run shell commands in the foreground when you need the result. To monitor a "
+                "background command, use the exact shell_id returned by shell with run_in_background=true "
+                "in this turn. Ignore any shell IDs from earlier turns. If no current shell ID exists, "
+                "run the needed command instead of guessing or polling an ID, after checking whether "
+                "repeating the command would be safe.")
             if request.get("skills"):
                 cfg["instruction"] += (
                     "\nSelected skills are read-only at .skills/<skill-name>/ in this workspace. "
@@ -184,7 +185,11 @@ def execute(channel, request, root):
                     json.dumps(list(files.paths), ensure_ascii=False))
             if os.getenv("TASI_SESSION_ROOT") or os.getenv("TASI_RUNC_ROOT") or os.getenv("TASI_AGENT_USER"):
                 if os.getenv("TASI_SESSION_ROOT"):
-                    role = "You are root in your Docker session. Use apt-get without sudo."
+                    role = ("You are root in your Docker session. Use apt-get without sudo. "
+                            "System packages are installed in this session's private layer.")
+                elif os.getenv("TASI_RUNC_ROOT") == "2":
+                    role = ("You are root in your Docker session. Its base filesystem is read-only. "
+                            "Install dependencies in the workspace, for example into a Python virtual environment.")
                 elif os.getenv("TASI_RUNC_ROOT"):
                     role = ("You are root inside the Docker container. The system image is read-only. "
                             "Install user packages into the workspace, for example in a virtual environment.")

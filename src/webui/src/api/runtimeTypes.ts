@@ -5,10 +5,13 @@ export interface ChatRun {
   agent_name: string;
   status: "running" | "waiting_approval" | "cancelling" | "completed" | "failed" | "cancelled" | "interrupted";
   created: number;
+  /** Start time in the server's session-history clock. */
+  history_started_at?: string;
   updated: number;
   last_event: number;
   error: string;
   worker_done?: boolean;
+  pending_followups?: Array<{ id: string; text: string }>;
 }
 
 export interface ToolApproval {
@@ -40,3 +43,5 @@ export interface AgentRuntimeSettings {
   programmatic_tools_enabled: boolean;
   programmatic_max_calls: number;
 }
+
+export type RunConcurrency = Pick<AgentRuntimeSettings, "max_live_runs" | "max_live_runs_per_user">;

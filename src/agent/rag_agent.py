@@ -6,6 +6,7 @@ from typing import Any, Dict, List, Optional, Union
 from src.agent.agent_interface import Agent
 from src.agent.base_agent import BaseAgent, agent_runtime_args_from_config
 from src.agent.providers.llm.response import ThinkStreamFilter, strip_think_content
+from src.agent.runtime.steering import SteeringUpdate, checkpoint
 from src.agent.tools.base_tool import BaseTool
 from src.common import g_config, logger
 from src.common.citations import (
@@ -133,6 +134,21 @@ class RAGAgent(BaseAgent):
             reference_list = []
             retrieval_error = str(e)
 
+        # Retrieval can be a slow first step. Apply new input before deciding
+        # there are no matching sources and returning a refusal.
+        update = checkpoint(self)
+        if update.messages:
+            history = [*(history or []), {"role": "user", "content": query}]
+            query = "\n".join(item["text"] for item in update.messages)
+            yield from update.chunks(self.name)
+            try:
+                reference_list = self._retrieve_references(query)
+                retrieval_error = None
+            except Exception as e:
+                logger.error("RAGAgent updated retrieval failed: %s", type(e).__name__)
+                reference_list = []
+                retrieval_error = str(e)
+
         kb_citations = citations_from_kb_references(reference_list)
         session_citations = citations_from_session_context(history)
         citations = citation_source_links(merge_citations(kb_citations, session_citations), user_id=getattr(self, "user_id", ""))
@@ -148,6 +164,7 @@ class RAGAgent(BaseAgent):
         session_context = self._format_session_sources(session_citations)
         has_retrieved_context = bool(citations) and (
             kb_context != "No relevant knowledge base content was retrieved." or bool(session_context)
+            or any(source["type"] == "image_attachment" for source in session_citations)
         )
         system_instruction = self._get_context(query, use_emotion=self.use_emotion, language=self.language)
         refusal_instruction = getattr(self, "refusal_instruction", "").strip()
@@ -206,6 +223,10 @@ class RAGAgent(BaseAgent):
                     "No relevant knowledge base content was retrieved. "
                     "Answer the user's question using your general model knowledge, and do not claim the answer came from the knowledge base."
                 )
+        if not getattr(self, "use_knowledge_base", True) and session_citations:
+            system_instruction += "\n\n" + citation_prompt_instructions()
+            if session_context:
+                system_instruction += "\n\n## Session Attachment Sources\n" + session_context
         messages = self._build_messages(query, system_instruction, history=history)
 
         full_response_content = ""
@@ -216,8 +237,27 @@ class RAGAgent(BaseAgent):
         think_filter = ThinkStreamFilter()
 
         try:
-            response = self._call_llm(messages, **self._reasoning_llm_kwargs(default=False))
+            response = self._call_llm(messages, steering=True, **self._reasoning_llm_kwargs(default=False))
             for chunk in response:
+                if isinstance(chunk, SteeringUpdate):
+                    if full_response_content:
+                        self._persist_session_assistant_message(full_response_content, reasoning_content=full_reasoning_content)
+                    full_response_content = full_reasoning_content = pending_emotion_text = ""
+                    emotion_value = None
+                    citation_text_filter = CitationTextStreamFilter()
+                    think_filter = ThinkStreamFilter()
+                    query = "\n".join(item["text"] for item in chunk.messages)
+                    yield from chunk.chunks(self.name)
+                    try:
+                        references = self._retrieve_references(query)
+                        if references:
+                            citations = citation_source_links(merge_citations(citations, citations_from_kb_references(references)),
+                                                              user_id=self.user_id)
+                            messages[0]["content"] += "\n\n## Sources for the new user input\n" + self._format_references(references, citations)
+                            citation_status = None
+                    except Exception as e:
+                        logger.error("RAGAgent updated retrieval failed: %s", type(e).__name__)
+                    continue
                 if not chunk.choices:
                     continue
                 choice = chunk.choices[0]

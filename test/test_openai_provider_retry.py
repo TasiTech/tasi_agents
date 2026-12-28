@@ -2,6 +2,7 @@ import json
 import logging
 
 import requests
+import pytest
 
 from src.agent.providers.llm.openai_provider import OpenAIProvider
 from src.agent.providers.llm.vllm_provider import VLLMProvider
@@ -58,6 +59,42 @@ def test_openai_provider_defaults_request_timeout_to_sixty_seconds(monkeypatch):
     )
 
     assert captured["timeout"] == 60.0
+
+
+def test_openai_provider_applies_configured_generation_parameters(monkeypatch):
+    sent = []
+
+    def fake_post(*args, **kwargs):
+        sent.append(kwargs["json"])
+        return _FakeResponse()
+
+    monkeypatch.setattr("src.agent.providers.llm.openai_provider.requests.post", fake_post)
+    provider = _make_provider()
+    provider.config["extra_body"] = {"temperature": 0.7, "seed": 12}
+    provider.config["generation"] = {
+        "temperature": 0,
+        "top_p": 0.8,
+        "frequency_penalty": None,
+        "max_completion_tokens": 512,
+        "messages": ["not a generation parameter"],
+    }
+    messages = [{"role": "user", "content": "hello"}]
+    provider.chat_completion(messages=messages, stream=True)
+    assert sent[-1]["temperature"] == 0
+    assert sent[-1]["top_p"] == 0.8
+    assert sent[-1]["max_completion_tokens"] == 512
+    assert sent[-1]["seed"] == 12
+    assert sent[-1]["messages"] == messages
+    assert "frequency_penalty" not in sent[-1]
+
+    provider.chat_completion(messages=messages, stream=False, temperature=0.25)
+    assert sent[-1]["temperature"] == 0.25
+
+    provider.config["generation"] = {}
+    provider.chat_completion(messages=messages, stream=False)
+    assert sent[-1]["temperature"] == 0.7
+    assert "top_p" not in sent[-1]
+    assert "max_completion_tokens" not in sent[-1]
 
 
 def test_openai_provider_defaults_stream_request_timeout_to_five_minutes(monkeypatch):
@@ -189,6 +226,23 @@ def test_openai_provider_retries_on_timeout(monkeypatch):
 
     assert calls["count"] == 2
     assert response.choices[0].message.content == "ok"
+
+
+def test_optional_nonstream_model_request_is_bounded_and_does_not_retry(monkeypatch):
+    provider = _make_provider()
+    attempts = []
+
+    def unavailable(*args, **kwargs):
+        attempts.append(kwargs)
+        raise requests.Timeout("no model response")
+
+    monkeypatch.setattr("src.agent.providers.llm.openai_provider.requests.post", unavailable)
+    with pytest.raises(RuntimeError, match="1 attempts"):
+        provider.chat_completion(messages=[], stream=False, auxiliary=True, timeout=120,
+                                 response_format={"type": "json_object"})
+
+    assert [call["timeout"] for call in attempts] == [6.0]
+    assert "auxiliary" not in attempts[0]["json"]
 
 
 def test_openai_provider_retries_on_retryable_status(monkeypatch):

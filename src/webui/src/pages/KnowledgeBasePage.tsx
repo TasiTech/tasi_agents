@@ -3,6 +3,8 @@ import { ApiClient } from "../api/client";
 import type { TuningOptions } from "../api/kbTuningTypes";
 import KbTuningPanel from "../components/KbTuningPanel";
 import ListPagination, { useListPagination } from "../components/ListPagination";
+import { FilePreviewDialog } from "../components/FilePreview";
+import { filePreviewKind, type PreviewFile } from "../utils/filePreview";
 import type { TranslateFn } from "../types";
 import { bytesToBase64 } from "../utils/audio";
 
@@ -188,6 +190,7 @@ export default function KnowledgeBasePage({ api, userId, selectedKb, onSelectedK
   const [boundDocIds, setBoundDocIds] = useState<Set<string>>(new Set());
   const [docTasks, setDocTasks] = useState<Record<string, DocTaskState>>({});
   const [previewDoc, setPreviewDoc] = useState<DocItem | null>(null);
+  const [originalFile, setOriginalFile] = useState<PreviewFile>();
   const [previewChunks, setPreviewChunks] = useState<KbChunkPreview[]>([]);
   const [previewLoading, setPreviewLoading] = useState(false);
   const [chunkBusy, setChunkBusy] = useState<Record<string, "saving" | "deleting">>({});
@@ -1044,6 +1047,7 @@ export default function KnowledgeBasePage({ api, userId, selectedKb, onSelectedK
         </section>
       )}
 
+      <FilePreviewDialog api={api} userId={userId} file={originalFile} tr={tr} onClose={() => setOriginalFile(undefined)} />
       {previewDoc && (
         <div className="kb-chunk-modal-backdrop" role="presentation" onClick={() => setPreviewDoc(null)}>
           <section
@@ -1068,9 +1072,15 @@ export default function KnowledgeBasePage({ api, userId, selectedKb, onSelectedK
                 <section className="kb-chunk-document-pane" aria-label={tr("Document preview", "文档预览")}>
                   <div className="kb-chunk-document-toolbar">
                     <span>{tr("Document", "文档")}</span>
-                    <a href={api.fileRenderUrl(userId, { docId: previewDoc.id })} target="_blank" rel="noreferrer">
-                      {tr("Open Original", "打开原文")}
-                    </a>
+                    {filePreviewKind(previewDoc.name) ? (
+                      <button type="button" onClick={() => setOriginalFile({ filename: previewDoc.name, docId: previewDoc.id })}>
+                        {tr("Open Original", "打开原文")}
+                      </button>
+                    ) : (
+                      <a href={api.fileRenderUrl(userId, { docId: previewDoc.id })} target="_blank" rel="noreferrer">
+                        {tr("Open Original", "打开原文")}
+                      </a>
+                    )}
                   </div>
                   <div className="kb-chunk-document-text">
                     {previewChunks.map((chunk, index) => {

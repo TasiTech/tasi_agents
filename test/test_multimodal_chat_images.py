@@ -3,6 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from src.agent.base_agent import BaseAgent
+from src.common.citations import citations_from_session_context
 
 
 def _bare_agent() -> BaseAgent:
@@ -61,8 +62,11 @@ def test_session_image_attachment_becomes_multimodal_user_content(tmp_path: Path
 
     content = messages[-1]["content"]
     assert isinstance(content, list)
-    assert any(part == {"type": "text", "text": "Session image attachment: photo.png"} for part in content)
-    assert any(
-        part == {"type": "image_url", "image_url": {"url": "data:image/png;base64,ZmFrZS1pbWFnZQ=="}}
-        for part in content
-    )
+    source, = citations_from_session_context(history)
+    image_index = next(index for index, part in enumerate(content) if part["type"] == "image_url")
+    assert content[image_index - 1] == {
+        "type": "text", "text": f"Citation ID: {source['id']} | Session image attachment: photo.png",
+    }
+    assert content[image_index] == {
+        "type": "image_url", "image_url": {"url": "data:image/png;base64,ZmFrZS1pbWFnZQ=="},
+    }

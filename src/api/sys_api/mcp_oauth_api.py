@@ -1,4 +1,4 @@
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import HTMLResponse
 import logging
 import secrets
@@ -28,24 +28,31 @@ logging.getLogger("uvicorn.access").addFilter(OAuthCallbackLogFilter())
 @router.get("/oauth")
 def connections():
     user = current_user()["user_id"]
-    config = mcp_oauth.profiles()
+    saved = mcp_oauth.saved_services(user)
+    config = {**saved, **mcp_oauth.profiles()}
     grants = mcp_oauth.grants(user)
     virtual = vm.required(user)
     issues = {}
     discovered = mcp_catalog.saved_tools(user, issues=issues) if grants and virtual else []
     result = []
     for name in sorted(config):
+        connected = name in grants
+        if name in mcp_oauth.KLING_PROFILES and not connected and name not in saved:
+            continue
         try:
-            mcp_oauth.profile(name)
+            mcp_oauth.profile(name, user)
             mcp_oauth.cipher()
             configured = True
         except mcp_oauth.OAuthError:
             configured = False
         entry = config[name] if isinstance(config[name], dict) else {}
-        connected = name in grants
+        try:
+            url = mcp_oauth.https_url(entry.get("url")).geturl()
+        except mcp_oauth.OAuthError:
+            url = ""
         tools = [tool.remote_name for tool in discovered if tool.mcp_server_name == name]
         result.append({
-            "name": name, "label": entry.get("label", name), "url": entry.get("url", "") if configured or name in mcp_oauth.KLING_PROFILES else "",
+            "name": name, "label": entry.get("label", name), "url": url,
             "configured": configured, "connected": connected,
             "tools": tools, "discovery_required": virtual,
             "issue": issues.get(name, "sandbox" if connected and virtual and not tools else ""),
@@ -54,10 +61,10 @@ def connections():
 
 
 @router.post("/oauth/{name}/start")
-def start(name: str):
+def start(name: str, request: Request):
     actor = current_user()
     try:
-        url = mcp_oauth.begin(actor["user_id"], actor["csrf"], name)
+        url = mcp_oauth.begin(actor["user_id"], actor["csrf"], name, request.headers.get("origin"))
     except KeyError as exc:
         raise HTTPException(404, "MCP OAuth connection not found") from exc
     except mcp_oauth.OAuthError as exc:
@@ -84,7 +91,7 @@ def callback():
     const response = await fetch(location.pathname, {{
       method: "POST", credentials: "same-origin",
       headers: {{ "Content-Type": "application/json", "X-CSRF-Token": csrf }},
-      body: JSON.stringify({{ state: params.get("state"), code: params.get("code") }})
+      body: JSON.stringify({{ state: params.get("state"), code: params.get("code"), issuer: params.get("iss") }})
     }});
     if (!response.ok) throw new Error();
     status.textContent = "MCP 已授权。请关闭此页返回 TASI Agents。";
@@ -101,13 +108,14 @@ def callback():
 class OAuthCallback(BaseModel):
     state: str = Field(min_length=1, max_length=128)
     code: str = Field(min_length=1, max_length=4096)
+    issuer: str | None = Field(default=None, max_length=2048)
 
 
 @router.post("/oauth/callback")
 def finish(body: OAuthCallback):
     actor = current_user()
     try:
-        name = mcp_oauth.complete(actor["user_id"], actor["csrf"], body.state, body.code)
+        name = mcp_oauth.complete(actor["user_id"], actor["csrf"], body.state, body.code, body.issuer)
     except (KeyError, mcp_oauth.OAuthError) as exc:
         raise HTTPException(400, "MCP authorization did not complete") from exc
     if vm.required(actor["user_id"]):

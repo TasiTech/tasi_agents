@@ -1,8 +1,68 @@
 import { useEffect, useState } from "react";
 import { Alert, Button, Card, Form, Input, InputNumber, Select, Space, Switch, Typography } from "antd";
 import type { ApiClient } from "../api/client";
-import type { AgentRuntimeSettings } from "../api/runtimeTypes";
+import type { AgentRuntimeSettings, RunConcurrency } from "../api/runtimeTypes";
 import type { TranslateFn } from "../types";
+
+export function AgentConcurrencySettings({ api, tr }: { api: ApiClient; tr: TranslateFn }): JSX.Element {
+  const [form] = Form.useForm<RunConcurrency>();
+  const [loaded, setLoaded] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [saved, setSaved] = useState(false);
+  const [error, setError] = useState<"load" | "save">();
+
+  useEffect(() => {
+    let active = true;
+    void api.getAgentRuntimeSettings().then(({ settings }) => {
+      if (!active) return;
+      form.setFieldsValue(settings);
+      setLoaded(true);
+    }).catch(() => { if (active) setError("load"); });
+    return () => { active = false; };
+  }, [api, form]);
+
+  const save = async (values: RunConcurrency) => {
+    setSaving(true);
+    setSaved(false);
+    setError(undefined);
+    try {
+      const { settings } = await api.saveRunConcurrency(values);
+      form.setFieldsValue(settings);
+      setSaved(true);
+    } catch {
+      setError("save");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return <section className="settings-subsection settings-divider">
+    <div className="settings-section-header">
+      <h4>{tr("Agent concurrency", "智能体并发")}</h4>
+      <div className="settings-header-actions">
+        <Button type="primary" loading={saving} disabled={!loaded} onClick={() => form.submit()}>
+          {tr("Save concurrency limits", "保存并发限制")}
+        </Button>
+      </div>
+    </div>
+    <Typography.Paragraph type="secondary">{tr(
+      "Changes apply to new runs. Each conversation can run one task at a time. Tool tasks also follow sandbox capacity limits.",
+      "设置对新任务生效。同一会话同时运行一个任务，工具任务还受沙箱容量限制。",
+    )}</Typography.Paragraph>
+    {error && <Alert type="error" message={error === "load"
+      ? tr("Could not load concurrency limits.", "并发限制加载失败。")
+      : tr("Could not save concurrency limits.", "并发限制保存失败。")} />}
+    {saved && <Alert type="success" message={tr("Concurrency limits saved.", "并发限制已保存。")} />}
+    <Form form={form} layout="vertical" disabled={!loaded || saving} onFinish={save} onValuesChange={() => setSaved(false)}>
+      <Space wrap align="start">
+        <Form.Item name="max_live_runs" label={tr("Total concurrent runs", "全局任务并发数")}
+          rules={[{ required: true, type: "integer", min: 1, max: 128 }]}><InputNumber min={1} max={128} precision={0} /></Form.Item>
+        <Form.Item name="max_live_runs_per_user" label={tr("Concurrent runs per user", "每用户任务并发数")}
+          rules={[{ required: true, type: "integer", min: 1, max: 16 }]}><InputNumber min={1} max={16} precision={0} /></Form.Item>
+      </Space>
+    </Form>
+  </section>;
+}
 
 export default function AgentRuntimeSettingsCard({ api, tr }: { api: ApiClient; tr: TranslateFn }): JSX.Element {
   const [form] = Form.useForm();

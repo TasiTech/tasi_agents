@@ -7,6 +7,13 @@ services:
     env_file:
       - .env
     environment:
+      API_BIND_HOST: ${API_BIND_HOST:-0.0.0.0}
+      WEBUI_BIND_HOST: ${WEBUI_BIND_HOST:-0.0.0.0}
+      API_PORT: ${API_PORT:-10706}
+      WEBUI_PORT: ${WEBUI_PORT:-8501}
+      COMPOSE_PROJECT_NAME: ${COMPOSE_PROJECT_NAME:-tasi-agents}
+      WEBUI_TLS_CERT: ${WEBUI_TLS_CERT:-}
+      WEBUI_TLS_KEY: ${WEBUI_TLS_KEY:-}
       CONFIG_FILE: ${CONFIG_FILE:-config/config.yaml}
       RUNTIME_ROOT: /app
       WORKSPACE_BASE_PATH: ${WORKSPACE_BASE_PATH:-workspace}

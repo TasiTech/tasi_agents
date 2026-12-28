@@ -4,11 +4,67 @@ from src.common.citations import (
     annotate_used_citations,
     CitationTextStreamFilter,
     citations_from_kb_references,
+    citations_from_session_context,
     extract_citations_from_tool_content,
     format_kb_context,
     normalize_answer_citation_markers,
     strip_raw_citation_payload,
 )
+
+
+def test_session_sources_keep_each_uploads_own_passage_and_ignore_duplicate_bubbles():
+    from src.agent.sandbox.files import attachment_path
+
+    first = {"filename": "road.txt", "doc_id": "road", "kind": "document"}
+    other = {"filename": "weather.txt", "doc_id": "weather", "kind": "document"}
+    screenshot = {"filename": "weather.png", "doc_id": "photo", "kind": "image"}
+    note = "Sandbox relative file path (automatically imported when sandbox execution is enabled): "
+    history = [
+        {"type": "user_text", "text": "Inspect all uploads", "extra": {"attachments": [first, other, screenshot]}},
+        {"type": "session_context", "text": (
+            f"## Uploaded\n\n### road.txt\n```markdown\nUse winter tyres.\nKeep distance.\n```\n{note}"
+            f"{attachment_path('road', 'road.txt')}\n\n### weather.txt\n```markdown\nSnow on Friday.\n```\n"
+            f"{note}{attachment_path('weather', 'weather.txt')}"
+        ), "extra": {"attachments": [first, other]}},
+        {"type": "session_context", "text": "Image metadata only", "extra": {"attachments": [screenshot, first],
+         "source_excerpts": {"road": "Use winter tyres.\nKeep distance."}}},
+    ]
+
+    road, weather, photo = citations_from_session_context(history)
+    assert road["source_highlight"] == "Use winter tyres.\nKeep distance."
+    assert weather["source_highlight"] == "Snow on Friday."
+    assert photo["type"] == "image_attachment" and not photo["source_highlight"]
+    answer = f"Increase following distance.[^{road['id']}] `[^{weather['id']}]`"
+    assert [source["id"] for source in annotate_used_citations(answer, [road, weather, photo])] == [road["id"]]
+
+
+def test_short_marker_never_resolves_to_renumbered_or_ambiguous_source():
+    sources = [
+        {"id": "cite_1_exact", "index": 6},
+        {"id": "cite_1_other", "index": 7},
+        {"id": "session_1_photo", "index": 1},
+    ]
+    answer = "Unverified [^cite_1]. Unverified [^cite_6]. Verified [^session_1]."
+    assert normalize_answer_citation_markers(answer, sources).endswith("Verified [^session_1_photo].")
+    assert [source["id"] for source in annotate_used_citations(answer, sources)] == ["session_1_photo"]
+
+
+def test_session_source_offsets_preserve_passages_later_in_the_document():
+    from src.common.session_documents import _render_session_context
+
+    early = "Initial paragraph. " * 63
+    later = "The last section belongs to the same file."
+    attachment = {"doc_id": "single", "filename": "notes.txt"}
+    excerpts = {}
+    context = _render_session_context([
+        {**attachment, "content": early + "\n\n" + later, "has_source_text": True},
+        {"doc_id": "other", "filename": "other.txt", "content": "Separate document.", "has_source_text": True},
+    ], excerpts)
+    citations = citations_from_session_context([{"type": "session_context", "text": context,
+                                                "extra": {"source_excerpts": excerpts, "attachments": [attachment]}}])
+    assert len(citations) == 2
+    assert citations[-1]["source_highlight"] == later
+    assert all(source["metadata"]["doc_id"] == "single" for source in citations)
 
 
 def test_kb_references_become_citable_context():

@@ -7,15 +7,17 @@ from urllib.parse import urlsplit
 
 from typing import Any, Generator, Optional
 from src.common import logger
+from src.common.config import LLM_GENERATION_LIMITS
 from src.common.model_logging import summarize_model_request
 from .base import BaseLLMProvider
-from .dsml import DSMLFilter, permitted_functions
-from .response import ProviderResponse, ThinkStreamFilter, strip_think_content
+from .dsml import ToolCallFormatError, ToolCallMarkupFilter, permitted_functions
+from .response import ProviderResponse
 
 
 class OpenAIProvider(BaseLLMProvider):
     endpoint_path = "/chat/completions"
     supports_tool_choice = True
+    AUXILIARY_TIMEOUT_SECONDS = 6.0
 
     def chat_completion(
         self,
@@ -30,6 +32,7 @@ class OpenAIProvider(BaseLLMProvider):
     ) -> Any:
         kwargs.pop("max_tokens", None)
         reasoning_enabled = kwargs.pop("reasoning_enabled", None)
+        auxiliary = kwargs.pop("auxiliary", False) is True and not stream
         payload = {
             "model": self.model_name,
             "messages": self._normalize_messages(messages),
@@ -54,6 +57,9 @@ class OpenAIProvider(BaseLLMProvider):
                 if key != "max_tokens"
             }
         )
+        generation = self.config.get("generation")
+        if isinstance(generation, dict):
+            payload.update({key: generation[key] for key in LLM_GENERATION_LIMITS if generation.get(key) is not None})
         payload.update(self._reasoning_mode_payload(reasoning_enabled))
         payload.update({key: value for key, value in kwargs.items() if value is not None})
         payload.pop("max_tokens", None)
@@ -62,10 +68,14 @@ class OpenAIProvider(BaseLLMProvider):
         elif not stream:
             payload.pop("stream_options", None)
 
+        request_timeout = self._resolve_request_timeout(timeout, stream=stream)
+        if auxiliary:
+            request_timeout = min(request_timeout or self.AUXILIARY_TIMEOUT_SECONDS, self.AUXILIARY_TIMEOUT_SECONDS)
         response = self._post_with_retries(
             payload=payload,
             stream=stream,
-            timeout=self._resolve_request_timeout(timeout, stream=stream),
+            timeout=request_timeout,
+            **({"retry": False} if auxiliary else {}),
         )
 
         allowed = permitted_functions(tools, tool_choice)
@@ -83,9 +93,7 @@ class OpenAIProvider(BaseLLMProvider):
         for choice in payload_json.get("choices") or ():
             message = choice.get("message")
             if message and message.get("content"):
-                if allowed:
-                    message["content"] = strip_think_content(message["content"])
-                DSMLFilter(allowed).update(choice, message, final=True)
+                ToolCallMarkupFilter(allowed).update(choice, message, final=True)
         return ProviderResponse.from_payload(payload_json)
 
     def _reasoning_mode_payload(self, reasoning_enabled: Any) -> dict[str, Any]:
@@ -157,9 +165,10 @@ class OpenAIProvider(BaseLLMProvider):
         payload: dict[str, Any],
         stream: bool,
         timeout: Optional[float],
+        retry: bool = True,
     ) -> requests.Response:
         last_error: Exception | None = None
-        attempts = self.max_retries + 1
+        attempts = self.max_retries + 1 if retry else 1
         dropped_response_format = False
 
         for attempt in range(attempts):
@@ -197,7 +206,7 @@ class OpenAIProvider(BaseLLMProvider):
                     or response_headers.get("request-id")
                     or "",
                 )
-                if response.status_code in self.retry_status_codes and attempt < self.max_retries:
+                if response.status_code in self.retry_status_codes and attempt + 1 < attempts:
                     logger.warning(
                         "LLM request got retryable status %s for model %s (attempt %s/%s). Retrying.",
                         response.status_code,
@@ -224,7 +233,8 @@ class OpenAIProvider(BaseLLMProvider):
                     exc,
                 )
                 if (
-                    "response_format" in payload
+                    attempt + 1 < attempts
+                    and "response_format" in payload
                     and self.retry_without_response_format_on_timeout
                     and not dropped_response_format
                 ):
@@ -236,7 +246,7 @@ class OpenAIProvider(BaseLLMProvider):
                         self.model_name,
                     )
                     continue
-                if attempt >= self.max_retries:
+                if attempt + 1 >= attempts:
                     break
                 logger.warning(
                     "LLM request failed with %s for model %s (attempt %s/%s). Retrying.",
@@ -248,7 +258,7 @@ class OpenAIProvider(BaseLLMProvider):
                 self._sleep_before_retry(attempt)
             except RuntimeError as exc:
                 last_error = exc
-                if not self._is_retryable_runtime_error(exc) or attempt >= self.max_retries:
+                if not self._is_retryable_runtime_error(exc) or attempt + 1 >= attempts:
                     raise
                 logger.warning(
                     "LLM request hit retryable server error for model %s (attempt %s/%s). Retrying.",
@@ -277,8 +287,7 @@ class OpenAIProvider(BaseLLMProvider):
         self, response: requests.Response, allowed: set[str] | None = None,
     ) -> Generator[ProviderResponse, None, None]:
         response.encoding = "utf-8"
-        think_filters: dict[int, ThinkStreamFilter] = {}
-        dsml_filters: dict[int, DSMLFilter] = {}
+        markup_filters: dict[int, ToolCallMarkupFilter] = {}
         stream_started_at = time.monotonic()
         first_payload_at: float | None = None
         payload_count = 0
@@ -310,8 +319,8 @@ class OpenAIProvider(BaseLLMProvider):
             if data == "[DONE]":
                 # Some compatible servers omit the final stop delta.
                 remaining = []
-                for index, decoder in dsml_filters.items():
-                    if decoder.parts or decoder.prefix:
+                for index, decoder in markup_filters.items():
+                    if decoder.parts or decoder.prefix or decoder.rejected_call:
                         choice = {"index": index, "delta": {}, "finish_reason": "stop"}
                         decoder.update(choice, choice["delta"], final=True)
                         remaining.append(choice)
@@ -362,16 +371,12 @@ class OpenAIProvider(BaseLLMProvider):
                             self.model_name,
                             first_reasoning_at - stream_started_at,
                         )
-                if "content" in delta:
-                    if index not in think_filters:
-                        think_filters[index] = ThinkStreamFilter()
-                    delta["content"] = think_filters[index].feed(delta.get("content"))
-                if index not in dsml_filters:
-                    dsml_filters[index] = DSMLFilter(allowed or set())
+                if index not in markup_filters:
+                    markup_filters[index] = ToolCallMarkupFilter(allowed or set())
                 final = bool(choice.get("finish_reason"))
-                dsml_filters[index].update(choice, delta, final=final)
+                markup_filters[index].update(choice, delta, final=final)
                 if final:
-                    del dsml_filters[index]
+                    del markup_filters[index]
                 if delta.get("content"):
                     content_chunk_count += 1
                     if first_content_at is None:
@@ -413,8 +418,9 @@ class OpenAIProvider(BaseLLMProvider):
                 )
             yield ProviderResponse.from_payload(payload)
         else:
-            if any(decoder.parts for decoder in dsml_filters.values()):
-                raise RuntimeError("Model tool call stream ended unexpectedly")
+            if any(decoder.allowed and not decoder.native and (decoder.parts or decoder.interrupted_marker)
+                   for decoder in markup_filters.values()):
+                raise ToolCallFormatError("Model tool call stream ended unexpectedly")
 
     @staticmethod
     def _response_error_detail(response: requests.Response) -> str:

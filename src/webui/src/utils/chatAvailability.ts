@@ -9,7 +9,8 @@ export interface ChatAvailability {
 }
 
 export function chatRestriction(availability: ChatAvailability | undefined, agent: string): ToolRestriction | undefined {
-  if (!availability || availability.tool_status === "ready" || availability.qa_agents.includes(agent)) return;
+  if (!availability || availability.tool_status === "ready" || availability.qa_agents.includes(agent)
+    || (agent === "auto" && availability.qa_agents.length > 0)) return;
   return availability.tool_status;
 }
 
@@ -48,7 +49,7 @@ export function runFailureMessage(error: unknown, tr: TranslateFn): string | und
   }
   switch (detail) {
     case "Background run capacity reached; retry later":
-      return tr("Too many tasks are running. Please try again later.", "运行中的任务较多，请稍后重试。");
+      return tr("The concurrent task limit has been reached. Try again after a task finishes.", "已达到任务并发上限，请等其他任务结束后再试。");
     case "Background run exceeded its time limit":
       return tr("The task timed out. Try a smaller request.", "任务执行超时，请缩小任务范围后重试。");
     case "Run event output limit exceeded":
@@ -57,6 +58,24 @@ export function runFailureMessage(error: unknown, tr: TranslateFn): string | und
       return tr("The model request failed. The reply is incomplete.", "模型请求失败，回复未完成。");
     case "Virtual machine stream timed out":
       return tr("The sandbox connection timed out before the reply finished.", "沙箱通信超时，回复中断。");
+    case "Virtual machine run failed (image)":
+      return tr("The selected sandbox image is unavailable. Please try again later.", "当前沙箱镜像暂不可用，请稍后重试。");
+    case "Invalid voice recording":
+      return tr("The recording could not be read. Please record again.", "录音无法读取，请重新录制。");
+    case "No speech recognized":
+      return tr("No speech was recognized. Please record again.", "没有识别到语音，请重新录制。");
+    case "Speech recognition unavailable":
+      return tr("Speech recognition is unavailable. Please try again later.", "语音识别暂不可用，请稍后重试。");
+    case "Agent configuration not found":
+      return tr("That agent is unavailable. Check the @name in your message.", "找不到该智能体，请检查消息中的 @名称。");
+    case "No eligible chat agents are available":
+      return tr("No available agent can take this request.", "当前没有可接收这条消息的智能体。");
+    case "No agent can retrieve the requested knowledge":
+      return tr("No available agent can search the requested knowledge base.", "当前没有可检索所需知识库的智能体。");
+    case "No agent can perform the required tool action":
+      return tr("No available agent has the tools needed for this request.", "当前没有智能体具备此请求所需的工具。");
+    case "Send a message after the agent mention":
+      return tr("Type a message after the @agent name.", "请在 @智能体名称后输入消息。");
   }
 }
 

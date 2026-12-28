@@ -1,13 +1,17 @@
 """Docker lifecycle for the private controller. Never imported by a session worker."""
 from __future__ import annotations
 
+from contextlib import contextmanager
+from functools import cache
 import ipaddress
 import json
 import logging
 import os
+from pathlib import Path
 import re
 import socket
 import subprocess
+import tempfile
 import threading
 import uuid
 
@@ -34,6 +38,53 @@ _TMPFS = {
 }
 _COMMAND = ["-I", "-B", "/opt/tasi/session_manager.py"]
 _PROXY = ["-I", "-B", "/opt/tasi/public_proxy.py"]
+_RUNC_ROOT_LABEL = "io.tasi.runc-root"
+_SECCOMP_DEFAULT = "moby-24.0.9-seccomp.json"
+_NO_NEW_PRIVILEGES = {"no-new-privileges:true", "no-new-privileges"}
+
+
+@cache
+def _root_seccomp():
+    profile = json.loads(Path(__file__).with_name(_SECCOMP_DEFAULT).read_text(encoding="utf-8"))
+    # Only the pre-execution launcher needs these calls. The worker stacks
+    # another filter that permanently blocks mounts and namespace changes.
+    profile["syscalls"].append({
+        "names": ["unshare"], "action": "SCMP_ACT_ALLOW",
+        "args": [{"index": 0, "value": 0x38020000, "op": "SCMP_CMP_EQ"}],
+    })
+    for flags in (6, 14, 4096, 4135, 278528):
+        profile["syscalls"].append({
+            "names": ["mount"], "action": "SCMP_ACT_ALLOW",
+            "args": [{"index": 3, "value": flags, "op": "SCMP_CMP_EQ"}],
+        })
+    return profile
+
+
+@contextmanager
+def _security_options(root_sessions):
+    options = ["--security-opt=no-new-privileges:true"]
+    if not root_sessions:
+        yield options
+        return
+    with tempfile.TemporaryDirectory(prefix="tasi-seccomp-") as folder:
+        path = Path(folder) / "profile.json"
+        path.write_text(json.dumps(_root_seccomp(), separators=(",", ":")), encoding="utf-8")
+        yield [*options, "--security-opt=seccomp=" + str(path)]
+
+
+def _matches_security(security, root_sessions):
+    if len(security & _NO_NEW_PRIVILEGES) != 1:
+        return False
+    remaining = security - _NO_NEW_PRIVILEGES
+    if not root_sessions:
+        return not remaining
+    if len(remaining) != 1:
+        return False
+    value = next(iter(remaining))
+    try:
+        return value.startswith("seccomp=") and json.loads(value[8:]) == _root_seccomp()
+    except ValueError:
+        return False
 
 
 def _exclusions(value):
@@ -167,7 +218,7 @@ def _labels(values: dict) -> list[str]:
 class DockerBackend:
     """One disposable supervisor per user, with a distinct persistent named volume."""
 
-    def __init__(self, image: str, resources: dict, deployment: str, *, sandbox_mode="kata"):
+    def __init__(self, image: str, resources: dict, deployment: str, *, sandbox_mode="kata", allow_native=True):
         self.resources = validate_resources(resources)
         if sandbox_mode not in {"kata", "docker"}:
             raise ValueError("Invalid sandbox mode")
@@ -200,22 +251,29 @@ class DockerBackend:
         self._lock = threading.Lock()
         self._network_lock = threading.Lock()
         self.isolation_ready = self._preflight()
-        self.native_ready = sandbox_mode == "kata" and self.isolation_ready and self._preflight(native=True)
+        self.native_ready = allow_native and sandbox_mode == "kata" and self.isolation_ready and self._preflight(native=True)
+        if self._root_worker_version == "2":
+            self.docker_capabilities["root"] = self.isolation_ready and self._preflight(root_sessions=True)
 
-    def _preflight(self, *, native=False) -> bool:
+    def _preflight(self, *, native=False, root_sessions=False) -> bool:
         # Check the selected runtime in a disposable worker without user volumes.
         probe = "tasi-" + self.sandbox_mode + "-probe-" + uuid.uuid4().hex
         try:
             self._host = container_identity() if self.sandbox_mode == "docker" else kernel_identity()
-            answer = _docker(
-                "run", "--name", probe, "--rm", "--pull=never", *self.runtime_args, "--network=none", "--read-only",
-                "--ipc=private", "--cap-drop=ALL", "--security-opt=no-new-privileges:true",
-                "--user=65534:65534", "--pids-limit=128", "--no-healthcheck", "--log-driver=none",
-                f"--cpus={self.resources['vcpus']}", f"--memory={self.resources['memory_mib']}m",
-                *("--env=" + item for item in _limits(self.resources)),
-                *self._runtime_env("--env="),
-                "--tmpfs=/tmp:rw,nosuid,nodev,size=16m,mode=1777",
-                "--entrypoint", "python", self.image, *_COMMAND, "native-probe" if native else "probe")
+            if root_sessions:
+                user, command = "10001:10001", "runc-root-probe"
+            else:
+                user, command = "65534:65534", "native-probe" if native else "probe"
+            with _security_options(root_sessions) as security:
+                answer = _docker(
+                    "run", "--name", probe, "--rm", "--pull=never", *self.runtime_args, "--network=none", "--read-only",
+                    "--ipc=private", "--cap-drop=ALL", *security,
+                    "--user=" + user, "--pids-limit=128", "--no-healthcheck", "--log-driver=none",
+                    f"--cpus={self.resources['vcpus']}", f"--memory={self.resources['memory_mib']}m",
+                    *("--env=" + item for item in _limits(self.resources)),
+                    *self._runtime_env("--env="),
+                    "--tmpfs=/tmp:rw,nosuid,nodev,size=16m,mode=1777",
+                    "--entrypoint", "python", self.image, *_COMMAND, command)
             self._check_identity(answer)
         except (OSError, ValueError, RuntimeError) as exc:
             detail = str(exc)
@@ -231,8 +289,8 @@ class DockerBackend:
             # This probe uses the trusted built-in image without any user data.
             # Keep details in the controller log, not in the API response.
             detail = " ".join("".join(ch if ch.isprintable() else " " for ch in detail[-2000:]).split())
-            logging.getLogger(__name__).warning("%s preflight failed: %s",
-                                                "Native sandbox" if native else self.sandbox_mode + " sandbox", detail)
+            mode = "runc root session" if root_sessions else "Native sandbox" if native else self.sandbox_mode + " sandbox"
+            logging.getLogger(__name__).warning("%s preflight failed: %s", mode, detail)
             return False
         return True
 
@@ -264,10 +322,12 @@ class DockerBackend:
         values = [*_limits(self._size(machine)), *self._runtime_env()]
         policy = self._policy(machine)
         root = policy["user"] == "root"
-        layer = (machine.image or self.image)[7:] if root and self.sandbox_mode == "kata" else ""
+        version = self._root_worker_version
+        needs_layer = root and (self.sandbox_mode == "kata" or version == "2")
+        layer = (machine.image or self.image)[7:] if needs_layer else ""
         values.extend(["TASI_ROOT_LAYER=" + layer, "TASI_SESSION_NETWORK=" + str(int(policy["network"]))])
         if self.sandbox_mode == "docker" and root:
-            values.append("TASI_RUNC_ROOT=1")
+            values.append("TASI_RUNC_ROOT=" + version)
         if policy.get("private_network"):
             values.append("TASI_SESSION_PRIVATE=1")
         if policy.get("ssh"):
@@ -281,9 +341,11 @@ class DockerBackend:
         return policy
 
     def recycle_after_run(self, machine: Machine) -> bool:
-        # UID 0 is shared with PID 1. The container boundary is needed to
-        # terminate all descendants of a root job, including detached processes.
-        return self.sandbox_mode == "docker" and (machine.docker or {}).get("user") == "root"
+        # Older worker images clean up UID 0 jobs at the container boundary.
+        return self._root_worker_version == "1" and (machine.docker or {}).get("user") == "root"
+
+    def _root_sessions(self, machine: Machine) -> bool:
+        return self._root_worker_version == "2" and self._policy(machine)["user"] == "root"
 
     def _worker_image(self, image: str, *, custom=False) -> str:
         metadata = _inspect("image", image)
@@ -299,11 +361,13 @@ class DockerBackend:
         # Only the deployment worker runs the gateway. Older versions cannot
         # accept --ssh, even when the selected filesystem has an SSH client.
         if not custom:
+            version = labels.get(_RUNC_ROOT_LABEL, "") if self.sandbox_mode == "docker" else ""
+            self._root_worker_version = version if version in {"1", "2"} else ""
             self.docker_capabilities["ssh"] = self.docker_capabilities["network"] and labels.get("io.tasi.ssh-proxy") == "1"
             self.docker_capabilities["private_endpoints"] = (
                 self.docker_capabilities["network"] and labels.get("io.tasi.private-endpoints") == "1")
             if self.sandbox_mode == "docker":
-                self.docker_capabilities["root"] = labels.get("io.tasi.runc-root") == "1"
+                self.docker_capabilities["root"] = self._root_worker_version == "1"
         # A queued job can outlive a change to the approved local mapping.
         if custom and (labels.get("io.tasi.runtime") != self.image
                        or self.resolve_image(labels.get("io.tasi.archive")) != identity):
@@ -427,7 +491,7 @@ class DockerBackend:
                 or any(host.get(key) for key in ("Binds", "VolumesFrom", "DeviceRequests",
                                                  "DeviceCgroupRules", "PidMode", "UTSMode", "UsernsMode"))
                 or caps != set(_CAPS) or host.get("CapDrop") != ["ALL"]
-                or security not in ({"no-new-privileges:true"}, {"no-new-privileges"})
+                or not _matches_security(security, self._root_sessions(machine))
                 or host.get("Tmpfs") != _TMPFS or host.get("PidsLimit") != 256
                 or host.get("Memory") != memory or (self._swap_limit and host.get("MemorySwap") != memory)
                 or host.get("NanoCpus") != cpu or host["RestartPolicy"].get("Name") != "no"):
@@ -455,20 +519,21 @@ class DockerBackend:
                 raise NodeError("image") from exc
         labels = {**self._identity(machine), _PREFIX + "image": image}
         memory = str(machine.memory_mib or self.resources["memory_mib"]) + "m"
-        cid = _docker(
-            "container", "create", "--name", self.name(machine), *_labels(labels),
-            "--pull=never", *self.runtime_args, "--network=none", "--ipc=private", "--read-only", "--init=false",
-            "--restart=no", "--log-driver=none", "--no-healthcheck", "--user=0:0",
-            *("--env=" + item for item in self._environment(machine)),
-            *(f"--device=/dev/vfio/{g}:/dev/vfio/{g}:rw" for g in machine.gpu_groups),
-            "--workdir=/opt/tasi", "--cap-drop=ALL", *("--cap-add=" + cap for cap in _CAPS),
-            "--security-opt=no-new-privileges:true", "--pids-limit=256",
-            "--cpus=" + str(machine.vcpus or self.resources["vcpus"]), "--memory=" + memory,
-            *(["--memory-swap=" + memory] if self._swap_limit else []),
-            *(f"--tmpfs={path}:{opts}" for path, opts in _TMPFS.items()),
-            "--mount", f"type=volume,src={self.volume_name(machine)},dst=/sessions,volume-nocopy",
-            "--entrypoint", "python", image, *_COMMAND,
-        )
+        with _security_options(self._root_sessions(machine)) as security:
+            cid = _docker(
+                "container", "create", "--name", self.name(machine), *_labels(labels),
+                "--pull=never", *self.runtime_args, "--network=none", "--ipc=private", "--read-only", "--init=false",
+                "--restart=no", "--log-driver=none", "--no-healthcheck", "--user=0:0",
+                *("--env=" + item for item in self._environment(machine)),
+                *(f"--device=/dev/vfio/{g}:/dev/vfio/{g}:rw" for g in machine.gpu_groups),
+                "--workdir=/opt/tasi", "--cap-drop=ALL", *("--cap-add=" + cap for cap in _CAPS),
+                *security, "--pids-limit=256",
+                "--cpus=" + str(machine.vcpus or self.resources["vcpus"]), "--memory=" + memory,
+                *(["--memory-swap=" + memory] if self._swap_limit else []),
+                *(f"--tmpfs={path}:{opts}" for path, opts in _TMPFS.items()),
+                "--mount", f"type=volume,src={self.volume_name(machine)},dst=/sessions,volume-nocopy",
+                "--entrypoint", "python", image, *_COMMAND,
+            )
         if not _CONTAINER_ID.fullmatch(cid):
             raise RuntimeError("Invalid Docker create response")
         self._verify(machine, self._owned(machine, cid))

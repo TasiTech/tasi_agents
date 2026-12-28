@@ -130,13 +130,17 @@ def _document(user, doc_id):
 
 
 def bind(req):
-    user = _authorized(req.user_id)
-    session = req.session_id.strip()
-    if not session or len(session) > 256 or not 1 <= len(req.doc_ids) <= _MAX_FILES:
+    response, _ = bind_session(_authorized(req.user_id), req.session_id, req.doc_ids)
+    return response
+
+
+def bind_session(user, session, doc_ids):
+    session = session.strip()
+    if not session or len(session) > 256 or not 1 <= len(doc_ids) <= _MAX_FILES:
         raise HTTPException(400, "A session and valid attachment list are required")
     limit, remaining = _limit(), _TOTAL
     attachments, docs = [], []
-    for doc_id in dict.fromkeys(req.doc_ids):
+    for doc_id in dict.fromkeys(doc_ids):
         info = _document(user, doc_id)
         if not info:
             raise HTTPException(404, "Attachment not available to this user")
@@ -152,7 +156,7 @@ def bind(req):
                           user_id=user, session_id=session, source="vm_attachment",
                           extra={"doc_ids": [doc.doc_id for doc in docs], "attachments": attachments})
     return SessionContextAddResponse(result_code=ConversationOperResultCode.CONVERSATION_RESULT_CODE_SUCCESS,
-                                     result_message="VM attachments bound", docs=docs)
+                                     result_message="VM attachments bound", docs=docs), attachments
 
 
 def _history(user, session):
@@ -177,6 +181,7 @@ def stage(context, directory, limit):
     vm.authorize(user)
     root = _owner(user)
     remaining = _TOTAL
+    sources = {}
     for doc_id in _history(user, context.session_id):
         info = _document(user, doc_id)
         if not info:
@@ -203,4 +208,7 @@ def stage(context, directory, limit):
         elif hashlib.md5(data, usedforsecurity=False).hexdigest() != info.get("doc_hash"):
             continue
         remaining -= len(data)
-        put_missing(directory, attachment_path(doc_id, info["doc_name"]), data)
+        path = attachment_path(doc_id, info["doc_name"])
+        put_missing(directory, path, data)
+        sources[path] = {"doc_id": doc_id, "filename": info["doc_name"]}
+    return sources

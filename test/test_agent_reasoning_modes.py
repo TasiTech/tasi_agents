@@ -22,6 +22,8 @@ def _stream_chunk(content: str):
 def _prepare_direct_agent(agent, captured):
     agent.name = "direct"
     agent.instruction = ""
+    agent.args = {}
+    agent.user_id = "tester"
     agent.use_emotion = False
     agent.language = None
     agent._get_context = lambda *args, **kwargs: ""  # type: ignore[attr-defined]
@@ -33,6 +35,7 @@ def _prepare_direct_agent(agent, captured):
         "pending_text": pending,
     }
     agent._save_to_memory = lambda *args, **kwargs: None  # type: ignore[attr-defined]
+    agent._persist_session_assistant_message = lambda *args, **kwargs: None
     agent._generate_followup_questions = lambda *args, **kwargs: []
 
     def fake_call_llm(*args, **kwargs):

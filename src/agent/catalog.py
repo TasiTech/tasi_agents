@@ -195,14 +195,14 @@ class Catalog:
         with self.connect() as db:
             return self._inline_prompt(db, user, config)
 
-    def save_agent(self, manager, name, config, writer):
+    def save_agent(self, manager, name, config, writer, *, replace=False):
         target = str(config.get("name") or name)
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             current = manager.load_agent_config(name) or {}
             if current:
                 self._record(db, manager.user_id, "agent", name, agent_snapshot(current), publish=True)
-            candidate = self._inline_prompt(db, manager.user_id, {**current, **config})
+            candidate = self._inline_prompt(db, manager.user_id, config if replace else {**current, **config})
             version = self._record(db, manager.user_id, "agent", target, agent_snapshot(candidate))
             writer(candidate)
             db.execute("UPDATE resources SET production=? WHERE user_id=? AND kind='agent' AND name=?", (version, manager.user_id, target))

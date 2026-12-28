@@ -2,7 +2,7 @@
 
 适用于装有 Kata Containers 的 Linux amd64 和 arm64 Docker 主机。Docker 负责容器生命周期，用户工作容器强制使用 `--runtime=io.containerd.kata.v2 --cgroupns=private`。独立 KVM 节点部署仍可使用，两种部署的资源设置分别保存。
 
-随包部署默认使用 Kata。管理员可在安装或启动时通过 `--sandbox docker` 显式选择普通 Docker。该模式固定使用 `runc`，与宿主机共享内核，并继续按用户分配独立容器。执行控制器通过专用套接字接单，普通 Docker 中的会话以非 root 用户运行。两种模式共用镜像归档，运行时设置与用户容器数据卷按模式分别保存。安装和切换步骤见 [离线安装](offline_sandbox.md#选择沙箱)。
+随包部署默认使用 Kata。管理员可在安装或启动时通过 `--sandbox docker` 显式选择普通 Docker。该模式固定使用 `runc`，与宿主机共享内核，并按用户分配独立容器。执行控制器通过专用套接字接单。管理员可在执行设置中选择普通用户或 root。两种模式共用镜像归档，运行时设置与用户容器数据卷按模式分别保存。安装和切换步骤见 [离线安装](offline_sandbox.md#选择沙箱)。
 
 ## 在 Docker 宿主机安装 Kata
 
@@ -42,7 +42,11 @@ sudo bash ./install_kata.sh --check
 
 新部署的控制器和卷分别命名为 `tasi-execution-controller-<部署ID>`、`tasi-execution-link-<部署ID>` 和 `tasi-execution-state-<部署ID>`。已有部署通过其 ID 继续使用自己持有的卷。API 经连接卷中的 Unix 套接字派发整轮任务。API 只读挂载此卷，套接字只允许 root 连接。控制器独占 Docker 管理接口，使用固定工作镜像、容器参数和受管卷。控制器需要与宿主机 Docker 管理员相同的信任级别。务必审核控制器源码和依赖，禁止向外发布套接字，禁止向工作容器传递平台配置或挂载宿主机目录。
 
-同一用户的工具会话共用一个无外网容器，各会话使用不同的 Linux UID 和权限为 0700 的工作目录。每人最多同时运行 2 个不同会话，同一会话有任务时拒绝重复运行。全局最多运行 4 个用户容器，空闲 15 分钟回收，用户数据卷保留。容器故障不会回退到 API 本机执行。纯问答与固定的只读检索不分配容器。
+同一用户的工具会话共用一个容器，各会话使用不同的 Linux UID 和权限为 0700 的工作目录。每人最多同时运行 2 个不同会话，同一会话有任务时拒绝重复运行。全局最多运行 4 个用户容器，空闲 15 分钟回收，用户数据卷保留。容器故障不会回退到 API 本机执行。纯问答与固定的只读检索不分配容器。
+
+使用新版工作镜像时，`runc` 的 root 会话在各自的用户、进程、挂载和 IPC 命名空间内以 UID 0 运行，在外层容器中映射为各自的普通 UID。启动预检通过后才开放该选项。任务完成或取消后按会话清理进程，其他会话可以继续运行。支持用户命名空间 OverlayFS 的内核给每个会话分配独立的软件包层和 APT 锁，已完成任务的安装结果随会话保留。缺少 OverlayFS 支持时，会话可在自己的工作区使用虚拟环境及其他用户目录安装方式。
+
+控制器随包提供 [Moby 24.0.9 的 seccomp 配置](https://github.com/moby/moby/blob/v24.0.9/profiles/seccomp/default.json) 及其 Apache 2.0 许可证。root 会话启动完成后，工作进程叠加过滤器封闭创建命名空间及修改挂载的操作。
 
 管理员在沙箱执行设置中统一分配 CPU、内存和工作区容量。每用户默认 2 核、4096 MiB、10 GiB，上限分别为 4 核、8192 MiB、20 GiB。CPU 与内存按容器限制，新设置在已有任务结束后随下一次调度生效。工作区容量为新卷创建时的软配额，每 2 秒左右检查用量，超限时中止任务，保留文件。软配额不保证磁盘硬上限，生产环境还应监控磁盘余量。已有卷沿用原容量。备份时一并保留控制器状态卷和用户数据卷，旧版容器不自动导入。
 
@@ -66,7 +70,7 @@ sudo bash ./install_kata.sh --check
 
 ```bash
 # API_IMAGE 指向含完整依赖的本机 API 镜像，TAG 为本次发布版本
-docker build --network none --pull=false --build-arg API_IMAGE="$API_IMAGE" -f docker/Dockerfile.execution-deps -t "tasi-agents/execution-deps:$TAG" docker
+docker build --network none --pull=false --build-arg API_IMAGE="$API_IMAGE" -f docker/Dockerfile.execution-deps -t "tasi-agents/execution-deps:$TAG" .
 docker build --network none --pull=false --build-arg DEPS_IMAGE="tasi-agents/execution-deps:$TAG" -f docker/Dockerfile.execution-worker -t "tasi-agents/execution-worker:$TAG" .
 docker build --network none --pull=false -f docker/Dockerfile.execution-controller -t "tasi-agents/execution-controller:$TAG" .
 # DEPLOYMENT_ID 为固定的 16 位小写十六进制部署标识，须在后续升级中沿用
